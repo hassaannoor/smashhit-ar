@@ -6,7 +6,7 @@ APP=build/Payload/SmashAR.app
 rm -rf build && mkdir -p "$APP"
 SDK=$(xcrun --sdk iphoneos --show-sdk-path)
 xcrun --sdk iphoneos swiftc -O -sdk "$SDK" -target arm64-apple-ios15.0 \
-  Sources/main.swift -o "$APP/SmashAR"
+  Sources/*.swift -o "$APP/SmashAR"
 plutil -convert binary1 -o "$APP/Info.plist" Info.plist
 printf 'APPL????' > "$APP/PkgInfo"
 (cd build && zip -qry SmashAR.ipa Payload)

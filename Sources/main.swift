@@ -39,7 +39,7 @@ final class Ball {
 
 // MARK: - View controller
 
-final class GameViewController: UIViewController, ARSessionDelegate {
+final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDelegate {
     let sceneView = ARSCNView()
     let hud = UILabel()
     let message = UILabel()
@@ -61,6 +61,7 @@ final class GameViewController: UIViewController, ARSessionDelegate {
     let spawnDistance: Float = 3.5
     let haptic = UIImpactFeedbackGenerator(style: .medium)
     let heavyHaptic = UIImpactFeedbackGenerator(style: .heavy)
+    let planeHaptic = UIImpactFeedbackGenerator(style: .light)
 
     override var prefersStatusBarHidden: Bool { true }
     override var prefersHomeIndicatorAutoHidden: Bool { true }
@@ -74,6 +75,7 @@ final class GameViewController: UIViewController, ARSessionDelegate {
         sceneView.autoenablesDefaultLighting = true
         sceneView.automaticallyUpdatesLighting = true
         sceneView.session.delegate = self
+        sceneView.delegate = self
         sceneView.scene.physicsWorld.gravity = SCNVector3(0, -4.0, 0)
         view.addSubview(sceneView)
 
@@ -110,7 +112,7 @@ final class GameViewController: UIViewController, ARSessionDelegate {
 
         view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(handleTap(_:))))
         updateHUD()
-        message.text = "Move your phone around\nto start tracking…"
+        message.text = "Slowly move your phone around\nto scan the room…"
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -121,6 +123,7 @@ final class GameViewController: UIViewController, ARSessionDelegate {
         }
         let config = ARWorldTrackingConfiguration()
         config.environmentTexturing = .automatic
+        config.planeDetection = [.horizontal, .vertical]
         sceneView.session.run(config)
 
         let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
@@ -141,10 +144,44 @@ final class GameViewController: UIViewController, ARSessionDelegate {
             if case .normal = camera.trackingState {
                 if !self.trackingReady {
                     self.trackingReady = true
-                    if !self.running { self.message.text = "SMASH AR\n\nTap to start" }
+                    if !self.running { self.message.text = "SMASH AR\n\nGrids show the walls & floor\nyour phone is tracking.\n\nTap to start" }
                 }
             }
         }
+    }
+
+    // MARK: Tracking grid (ARSCNViewDelegate, render thread)
+
+    func renderer(_ renderer: SCNSceneRenderer, didAdd node: SCNNode, for anchor: ARAnchor) {
+        guard let plane = anchor as? ARPlaneAnchor else { return }
+        let geo = SCNPlane()
+        geo.materials = [Visuals.gridMaterial()]
+        let grid = SCNNode(geometry: geo)
+        grid.name = "grid"
+        layoutGrid(grid, for: plane)
+        grid.opacity = 0
+        grid.runAction(.sequence([
+            .fadeOpacity(to: 1, duration: 0.5),
+            .repeatForever(.sequence([.fadeOpacity(to: 0.5, duration: 1.4), .fadeOpacity(to: 1, duration: 1.4)])),
+        ]))
+        node.addChildNode(grid)
+        DispatchQueue.main.async { self.planeHaptic.impactOccurred() }
+    }
+
+    func renderer(_ renderer: SCNSceneRenderer, didUpdate node: SCNNode, for anchor: ARAnchor) {
+        guard let plane = anchor as? ARPlaneAnchor, let grid = node.childNode(withName: "grid", recursively: false) else { return }
+        layoutGrid(grid, for: plane)
+    }
+
+    func layoutGrid(_ grid: SCNNode, for plane: ARPlaneAnchor) {
+        guard let geo = grid.geometry as? SCNPlane else { return }
+        var w = plane.extent.x, h = plane.extent.z, rot: Float = 0
+        if #available(iOS 16.0, *) {
+            w = plane.planeExtent.width; h = plane.planeExtent.height; rot = plane.planeExtent.rotationOnYAxis
+        }
+        Visuals.sizeGrid(geo, width: w, height: h)
+        grid.simdPosition = plane.center
+        grid.simdOrientation = simd_quatf(angle: rot, axis: [0, 1, 0]) * simd_quatf(angle: -.pi / 2, axis: [1, 0, 0])
     }
 
     // MARK: Input
@@ -244,13 +281,10 @@ final class GameViewController: UIViewController, ARSessionDelegate {
     }
 
     func spawnPane(at pos: SIMD3<Float>, facing camPos: SIMD3<Float>, velocity: SIMD3<Float>) {
-        let w = Float.random(in: 0.35...0.8)
-        let h = Float.random(in: 0.35...0.8)
-        let t: Float = 0.015
-        let box = SCNBox(width: CGFloat(w), height: CGFloat(h), length: CGFloat(t), chamferRadius: 0)
-        box.materials = [glassMaterial()]
-
-        let node = SCNNode(geometry: box)
+        let w = Float.random(in: 0.3...0.7)
+        let h = Float.random(in: 0.3...0.7)
+        let t = Float.random(in: 0.08...0.2)
+        let node = Visuals.glassBlock(width: w, height: h, depth: t)
         node.simdWorldPosition = pos
         node.simdLook(at: SIMD3<Float>(camPos.x, pos.y, camPos.z))
         node.opacity = 0
@@ -276,19 +310,6 @@ final class GameViewController: UIViewController, ARSessionDelegate {
         node.runAction(.repeatForever(.rotateBy(x: 0, y: .pi * 2, z: 0, duration: 2)))
         sceneView.scene.rootNode.addChildNode(node)
         crystals.append(Crystal(node: node, velocity: velocity))
-    }
-
-    func glassMaterial() -> SCNMaterial {
-        let m = SCNMaterial()
-        m.lightingModel = .physicallyBased
-        m.diffuse.contents = UIColor(red: 0.65, green: 0.9, blue: 1.0, alpha: 0.35)
-        m.metalness.contents = 0.1
-        m.roughness.contents = 0.05
-        m.transparencyMode = .dualLayer
-        m.blendMode = .alpha
-        m.isDoubleSided = true
-        m.writesToDepthBuffer = false
-        return m
     }
 
     // MARK: Game loop
@@ -390,33 +411,43 @@ final class GameViewController: UIViewController, ARSessionDelegate {
     }
 
     func shatter(_ p: Pane, impulseDir: SIMD3<Float>) {
-        let cols = 4, rows = 4
-        let sw = p.size.x / Float(cols), sh = p.size.y / Float(rows)
-        let mat = glassMaterial()
-        for i in 0..<cols {
-            for j in 0..<rows {
-                let shardW = sw * Float.random(in: 0.6...1.0)
-                let shardH = sh * Float.random(in: 0.6...1.0)
-                let geo = SCNBox(width: CGFloat(shardW), height: CGFloat(shardH), length: CGFloat(p.thickness), chamferRadius: 0)
-                geo.materials = [mat]
-                let shard = SCNNode(geometry: geo)
-                let localPos = SIMD3<Float>(-p.size.x / 2 + sw * (Float(i) + 0.5),
-                                            -p.size.y / 2 + sh * (Float(j) + 0.5), 0)
-                shard.simdWorldTransform = p.node.simdWorldTransform
-                shard.simdWorldPosition = p.node.simdConvertPosition(localPos, to: nil)
-                let body = SCNPhysicsBody(type: .dynamic, shape: SCNPhysicsShape(geometry: geo))
-                body.mass = 0.02
-                body.categoryBitMask = 0
-                body.collisionBitMask = 0
-                let outward = shard.simdWorldPosition - p.node.simdWorldPosition
-                let jitter = SIMD3<Float>(.random(in: -1...1), .random(in: -0.5...1.5), .random(in: -1...1))
-                body.velocity = SCNVector3(impulseDir * Float.random(in: 1.5...3.5) + outward * 4 + jitter * 0.6)
-                body.angularVelocity = SCNVector4(Float.random(in: -1...1), Float.random(in: -1...1),
-                                                  Float.random(in: -1...1), Float.random(in: 5...15))
-                shard.physicsBody = body
-                sceneView.scene.rootNode.addChildNode(shard)
-                shard.runAction(.sequence([.wait(duration: 1.2), .fadeOut(duration: 0.6), .removeFromParentNode()]))
-            }
+        let cols = 3, rows = 3, layers = 2
+        let cw = p.size.x / Float(cols), ch = p.size.y / Float(rows), cd = p.thickness / Float(layers)
+        let mat = Visuals.glassMaterial()
+        let root = sceneView.scene.rootNode
+        let center = p.node.simdWorldPosition
+        for i in 0..<cols { for j in 0..<rows { for k in 0..<layers {
+            let sw = cw * .random(in: 0.55...0.95), sh = ch * .random(in: 0.55...0.95), sd = cd * .random(in: 0.6...0.95)
+            let geo = SCNBox(width: CGFloat(sw), height: CGFloat(sh), length: CGFloat(sd), chamferRadius: 0.003)
+            geo.materials = [mat]
+            let chunk = SCNNode(geometry: geo)
+            chunk.addChildNode(Visuals.edgeFrame(width: sw, height: sh, depth: sd, thickness: 0.003))
+            let localPos = SIMD3<Float>(-p.size.x / 2 + cw * (Float(i) + 0.5),
+                                        -p.size.y / 2 + ch * (Float(j) + 0.5),
+                                        -p.thickness / 2 + cd * (Float(k) + 0.5))
+            chunk.simdWorldTransform = p.node.simdWorldTransform
+            chunk.simdWorldPosition = p.node.simdConvertPosition(localPos, to: nil)
+            let body = SCNPhysicsBody(type: .dynamic, shape: SCNPhysicsShape(geometry: geo))
+            body.mass = 0.05
+            body.categoryBitMask = 0
+            body.collisionBitMask = 0
+            let outward = chunk.simdWorldPosition - center
+            let jitter = SIMD3<Float>(.random(in: -1...1), .random(in: -0.3...1.5), .random(in: -1...1))
+            body.velocity = SCNVector3(impulseDir * .random(in: 1.5...3.5) + outward * 5 + jitter * 0.7)
+            body.angularVelocity = SCNVector4(Float.random(in: -1...1), Float.random(in: -1...1),
+                                              Float.random(in: -1...1), Float.random(in: 4...12))
+            chunk.physicsBody = body
+            root.addChildNode(chunk)
+            chunk.runAction(.sequence([.wait(duration: 1.0), .fadeOut(duration: 0.7), .removeFromParentNode()]))
+        } } }
+
+        // Burst of sparks filling the block's volume.
+        if let shape = p.node.geometry {
+            let sparks = SCNNode()
+            sparks.simdWorldTransform = p.node.simdWorldTransform
+            sparks.addParticleSystem(Visuals.shatterSparks(in: shape))
+            root.addChildNode(sparks)
+            sparks.runAction(.sequence([.wait(duration: 1.5), .removeFromParentNode()]))
         }
         removePane(p)
     }
