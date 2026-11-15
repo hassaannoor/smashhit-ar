@@ -433,7 +433,9 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
             body.collisionBitMask = 0
             let outward = chunk.simdWorldPosition - center
             let jitter = SIMD3<Float>(.random(in: -1...1), .random(in: -0.3...1.5), .random(in: -1...1))
-            body.velocity = SCNVector3(impulseDir * .random(in: 1.5...3.5) + outward * 5 + jitter * 0.7)
+            let push: SIMD3<Float> = impulseDir * Float.random(in: 1.5...3.5)
+            let spread: SIMD3<Float> = outward * Float(5) + jitter * Float(0.7)
+            body.velocity = SCNVector3(push + spread)
             body.angularVelocity = SCNVector4(Float.random(in: -1...1), Float.random(in: -1...1),
                                               Float.random(in: -1...1), Float.random(in: 4...12))
             chunk.physicsBody = body
