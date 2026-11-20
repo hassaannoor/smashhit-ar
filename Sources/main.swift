@@ -1,36 +1,22 @@
-// SmashAR — a tiny Smash Hit–style proof of concept for ARKit.
-// Glass panes float toward you in your room. Tap to throw metal balls and shatter them.
-// Hit blue crystals for +3 balls. Let a pane reach you and you lose 10 balls.
+// SmashAR — a Smash Hit–style ARKit game.
+// Crystal obstacles float toward you in your room. Tap to throw metal balls and shatter them.
+// Balls bounce off your real floor. Hit purple gems for +3 balls; every 8 smashes in a row
+// raises the multiplier (more balls per throw). Let glass reach you and you lose 10 balls.
 
 import UIKit
 import ARKit
 import SceneKit
 import simd
 
-// MARK: - Game objects
-
-final class Pane {
-    let node: SCNNode
-    let size: SIMD2<Float>
-    let thickness: Float
-    let velocity: SIMD3<Float>
-    var traveled: Float = 0
-    var lastCamLocal: SIMD3<Float>?
-    init(node: SCNNode, size: SIMD2<Float>, thickness: Float, velocity: SIMD3<Float>) {
-        self.node = node; self.size = size; self.thickness = thickness; self.velocity = velocity
-    }
-}
-
-final class Crystal {
-    let node: SCNNode
-    let velocity: SIMD3<Float>
-    var traveled: Float = 0
-    init(node: SCNNode, velocity: SIMD3<Float>) { self.node = node; self.velocity = velocity }
+enum Category {
+    static let floor = 1
+    static let ball = 2
+    static let shard = 4
 }
 
 final class Ball {
     let node: SCNNode
-    var lastPos: SIMD3<Float>
+    var lastPos: V3
     let born: CFTimeInterval
     init(node: SCNNode, born: CFTimeInterval) {
         self.node = node; self.lastPos = node.simdWorldPosition; self.born = born
@@ -41,27 +27,39 @@ final class Ball {
 
 final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDelegate {
     let sceneView = ARSCNView()
-    let hud = UILabel()
+    let panel = ScorePanel()
     let message = UILabel()
     let flash = UIView()
 
-    var panes: [Pane] = []
-    var crystals: [Crystal] = []
+    var obstacles: [Obstacle] = []
     var balls: [Ball] = []
 
     var ballCount = 25
     var score = 0
+    var streak = 0
+    var multiplier = 1
     var running = false
     var trackingReady = false
+    var cameraConfigured = false
     var lastTime: CFTimeInterval = 0
     var spawnTimer: Float = 0
     var displayLink: CADisplayLink?
+    var liveShards = 0
+
+    // Floor: lowest detected horizontal plane, or an estimate until one is found.
+    var floorHeights: [UUID: Float] = [:]
+    var floorAnchorIDs = Set<UUID>()          // render-thread only
+    var estimatedFloorY: Float?
+    var floorY: Float? { floorHeights.values.min() ?? estimatedFloorY }
+    let floorGrid = SCNNode()
+    let shadowCatcher = SCNNode()
+    let floorCollider = SCNNode()
 
     let ballRadius: Float = 0.035
     let spawnDistance: Float = 3.5
     let haptic = UIImpactFeedbackGenerator(style: .medium)
     let heavyHaptic = UIImpactFeedbackGenerator(style: .heavy)
-    let planeHaptic = UIImpactFeedbackGenerator(style: .light)
+    let lightHaptic = UIImpactFeedbackGenerator(style: .light)
 
     override var prefersStatusBarHidden: Bool { true }
     override var prefersHomeIndicatorAutoHidden: Bool { true }
@@ -72,12 +70,14 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
 
         sceneView.frame = view.bounds
         sceneView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        sceneView.autoenablesDefaultLighting = true
         sceneView.automaticallyUpdatesLighting = true
+        sceneView.antialiasingMode = .multisampling4X
         sceneView.session.delegate = self
         sceneView.delegate = self
-        sceneView.scene.physicsWorld.gravity = SCNVector3(0, -4.0, 0)
+        sceneView.scene.physicsWorld.gravity = SCNVector3(0, -6.0, 0)
         view.addSubview(sceneView)
+        setupLighting()
+        setupFloor()
 
         flash.frame = view.bounds
         flash.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -86,33 +86,33 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         flash.isUserInteractionEnabled = false
         view.addSubview(flash)
 
-        hud.translatesAutoresizingMaskIntoConstraints = false
-        hud.font = .monospacedDigitSystemFont(ofSize: 22, weight: .bold)
-        hud.textColor = .white
-        hud.shadowColor = .black
-        hud.shadowOffset = CGSize(width: 1, height: 1)
-        view.addSubview(hud)
+        panel.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(panel)
 
         message.translatesAutoresizingMaskIntoConstraints = false
-        message.font = .systemFont(ofSize: 26, weight: .heavy)
+        message.font = .systemFont(ofSize: 24, weight: .heavy)
         message.textColor = .white
         message.textAlignment = .center
         message.numberOfLines = 0
-        message.shadowColor = .black
-        message.shadowOffset = CGSize(width: 1, height: 1)
+        message.layer.shadowColor = ScorePanel.cyan.cgColor
+        message.layer.shadowRadius = 10
+        message.layer.shadowOpacity = 0.9
+        message.layer.shadowOffset = .zero
         view.addSubview(message)
 
         NSLayoutConstraint.activate([
-            hud.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
-            hud.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            message.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            panel.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -8),
+            panel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            panel.widthAnchor.constraint(equalTo: view.widthAnchor, multiplier: 0.92),
+            panel.heightAnchor.constraint(equalToConstant: 84),
+            message.centerYAnchor.constraint(equalTo: view.centerYAnchor, constant: -40),
             message.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
             message.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24),
         ])
 
         view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(handleTap(_:))))
         updateHUD()
-        message.text = "Slowly move your phone around\nto scan the room…"
+        message.text = "Slowly move your phone around\nand point it at the floor…"
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -137,6 +137,95 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         displayLink?.invalidate()
     }
 
+    // MARK: Scene setup
+
+    func setupLighting() {
+        let root = sceneView.scene.rootNode
+        let sun = SCNLight()
+        sun.type = .directional
+        sun.intensity = 600
+        sun.castsShadow = true
+        sun.shadowMode = .deferred
+        sun.shadowColor = UIColor(white: 0, alpha: 0.55)
+        sun.shadowRadius = 6
+        sun.shadowSampleCount = 8
+        sun.shadowMapSize = CGSize(width: 2048, height: 2048)
+        sun.automaticallyAdjustsShadowProjection = true
+        let sunNode = SCNNode()
+        sunNode.light = sun
+        sunNode.eulerAngles = SCNVector3(-Float.pi / 2 + 0.3, 0.4, 0)
+        root.addChildNode(sunNode)
+
+        let ambient = SCNLight()
+        ambient.type = .ambient
+        ambient.intensity = 250
+        let ambientNode = SCNNode()
+        ambientNode.light = ambient
+        root.addChildNode(ambientNode)
+    }
+
+    func setupFloor() {
+        let root = sceneView.scene.rootNode
+
+        let grid = SCNPlane(width: CGFloat(Visuals.floorSize), height: CGFloat(Visuals.floorSize))
+        grid.materials = [Visuals.floorMaterial()]
+        floorGrid.geometry = grid
+        floorGrid.eulerAngles.x = -.pi / 2
+        floorGrid.castsShadow = false
+        floorGrid.renderingOrder = -10
+        floorGrid.opacity = 0
+        root.addChildNode(floorGrid)
+
+        let catcher = SCNPlane(width: 30, height: 30)
+        let shadowMat = SCNMaterial()
+        shadowMat.lightingModel = .shadowOnly
+        catcher.materials = [shadowMat]
+        shadowCatcher.geometry = catcher
+        shadowCatcher.eulerAngles.x = -.pi / 2
+        shadowCatcher.castsShadow = false
+        shadowCatcher.isHidden = true
+        root.addChildNode(shadowCatcher)
+
+        // Invisible slab whose top surface is the real floor. Balls, shards and splinters bounce off it.
+        let slab = SCNBox(width: 60, height: 0.2, length: 60, chamferRadius: 0)
+        let invisible = SCNMaterial()
+        invisible.colorBufferWriteMask = []
+        invisible.writesToDepthBuffer = false
+        slab.materials = [invisible]
+        floorCollider.geometry = slab
+        floorCollider.castsShadow = false
+        floorCollider.position = SCNVector3(0, -100, 0)
+        let body = SCNPhysicsBody(type: .static, shape: SCNPhysicsShape(geometry: slab))
+        body.categoryBitMask = Category.floor
+        body.collisionBitMask = Category.ball | Category.shard
+        body.restitution = 0.7
+        body.friction = 0.5
+        floorCollider.physicsBody = body
+        root.addChildNode(floorCollider)
+    }
+
+    func applyFloor() {
+        guard let y = floorY else { return }
+        floorCollider.simdPosition = V3(0, y - 0.1, 0)
+        floorCollider.physicsBody?.resetTransform()
+        shadowCatcher.simdPosition = V3(0, y + 0.001, 0)
+        shadowCatcher.isHidden = false
+        if floorGrid.opacity == 0 && !floorGrid.hasActions {
+            floorGrid.runAction(.fadeOpacity(to: 1, duration: 0.6))
+        }
+    }
+
+    func configureCameraIfNeeded() {
+        guard !cameraConfigured, let cam = sceneView.pointOfView?.camera else { return }
+        cam.wantsHDR = true
+        cam.wantsExposureAdaptation = false
+        cam.exposureOffset = 0
+        cam.bloomIntensity = 1.1
+        cam.bloomThreshold = 0.85
+        cam.bloomBlurRadius = 14
+        cameraConfigured = true
+    }
+
     // MARK: ARSessionDelegate
 
     func session(_ session: ARSession, cameraDidChangeTrackingState camera: ARCamera) {
@@ -144,33 +233,82 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
             if case .normal = camera.trackingState {
                 if !self.trackingReady {
                     self.trackingReady = true
-                    if !self.running { self.message.text = "SMASH AR\n\nGrids show the walls & floor\nyour phone is tracking.\n\nTap to start" }
+                    if !self.running { self.showTitle() }
                 }
             }
         }
     }
 
-    // MARK: Tracking grid (ARSCNViewDelegate, render thread)
+    func showTitle() {
+        message.text = floorHeights.isEmpty
+            ? "SMASH AR\n\nPoint at the floor until\nthe glowing grid appears.\n\nTap to start"
+            : "SMASH AR\n\nFloor found.\n\nTap to start"
+    }
+
+    // MARK: Plane tracking (ARSCNViewDelegate, render thread)
+
+    func planeWorldY(_ plane: ARPlaneAnchor) -> Float {
+        (plane.transform * SIMD4<Float>(plane.center, 1)).y
+    }
+
+    func isFloor(_ plane: ARPlaneAnchor) -> Bool {
+        guard plane.alignment == .horizontal else { return false }
+        if ARPlaneAnchor.isClassificationSupported, case .floor = plane.classification { return true }
+        guard let camY = sceneView.session.currentFrame?.camera.transform.columns.3.y else { return false }
+        return planeWorldY(plane) < camY - 0.8
+    }
 
     func renderer(_ renderer: SCNSceneRenderer, didAdd node: SCNNode, for anchor: ARAnchor) {
         guard let plane = anchor as? ARPlaneAnchor else { return }
+        if isFloor(plane) {
+            floorAnchorIDs.insert(plane.identifier)
+            let y = planeWorldY(plane)
+            DispatchQueue.main.async {
+                let first = self.floorHeights.isEmpty
+                self.floorHeights[plane.identifier] = y
+                self.estimatedFloorY = nil
+                self.applyFloor()
+                if first {
+                    self.haptic.impactOccurred()
+                    if self.trackingReady && !self.running { self.showTitle() }
+                }
+            }
+            return
+        }
         let geo = SCNPlane()
         geo.materials = [Visuals.gridMaterial()]
         let grid = SCNNode(geometry: geo)
         grid.name = "grid"
+        grid.castsShadow = false
         layoutGrid(grid, for: plane)
         grid.opacity = 0
         grid.runAction(.sequence([
-            .fadeOpacity(to: 1, duration: 0.5),
-            .repeatForever(.sequence([.fadeOpacity(to: 0.5, duration: 1.4), .fadeOpacity(to: 1, duration: 1.4)])),
+            .fadeOpacity(to: 0.8, duration: 0.5),
+            .repeatForever(.sequence([.fadeOpacity(to: 0.35, duration: 1.4), .fadeOpacity(to: 0.8, duration: 1.4)])),
         ]))
         node.addChildNode(grid)
-        DispatchQueue.main.async { self.planeHaptic.impactOccurred() }
+        DispatchQueue.main.async { self.lightHaptic.impactOccurred() }
     }
 
     func renderer(_ renderer: SCNSceneRenderer, didUpdate node: SCNNode, for anchor: ARAnchor) {
-        guard let plane = anchor as? ARPlaneAnchor, let grid = node.childNode(withName: "grid", recursively: false) else { return }
-        layoutGrid(grid, for: plane)
+        guard let plane = anchor as? ARPlaneAnchor else { return }
+        if floorAnchorIDs.contains(plane.identifier) {
+            let y = planeWorldY(plane)
+            DispatchQueue.main.async {
+                self.floorHeights[plane.identifier] = y
+                self.applyFloor()
+            }
+            return
+        }
+        if let grid = node.childNode(withName: "grid", recursively: false) { layoutGrid(grid, for: plane) }
+    }
+
+    func renderer(_ renderer: SCNSceneRenderer, didRemove node: SCNNode, for anchor: ARAnchor) {
+        guard floorAnchorIDs.remove(anchor.identifier) != nil else { return }
+        DispatchQueue.main.async {
+            self.floorHeights[anchor.identifier] = nil
+            self.applyFloor()
+        }
     }
 
     func layoutGrid(_ grid: SCNNode, for plane: ARPlaneAnchor) {
@@ -194,31 +332,44 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         let p = g.location(in: sceneView)
         let near = sceneView.unprojectPoint(SCNVector3(Float(p.x), Float(p.y), 0))
         let far = sceneView.unprojectPoint(SCNVector3(Float(p.x), Float(p.y), 1))
-        let origin = SIMD3<Float>(near.x, near.y, near.z)
-        let dir = simd_normalize(SIMD3<Float>(far.x, far.y, far.z) - origin)
-        throwBall(from: origin + dir * 0.15, dir: dir)
+        let origin = V3(near.x, near.y, near.z)
+        let dir = simd_normalize(V3(far.x, far.y, far.z) - origin)
+
+        // Multiplier throws several balls in a tight spread for the price of one.
+        let side = simd_normalize(ConvexMesh.perpendicular(dir))
+        let up = simd_cross(side, dir)
+        for k in 0..<multiplier {
+            var d = dir
+            if k > 0 {
+                let a = Float(k) / Float(multiplier) * 2 * .pi
+                d = simd_normalize(dir + (side * cos(a) + up * sin(a)) * 0.035)
+            }
+            throwBall(from: origin + d * 0.15, dir: d)
+        }
         ballCount -= 1
         updateHUD()
         if ballCount <= 0 { gameOver() }
     }
 
-    func throwBall(from pos: SIMD3<Float>, dir: SIMD3<Float>) {
+    func throwBall(from pos: V3, dir: V3) {
         let sphere = SCNSphere(radius: CGFloat(ballRadius))
-        let m = SCNMaterial()
-        m.lightingModel = .physicallyBased
-        m.diffuse.contents = UIColor(white: 0.85, alpha: 1)
-        m.metalness.contents = 1.0
-        m.roughness.contents = 0.15
-        sphere.materials = [m]
+        sphere.segmentCount = 32
+        sphere.materials = [Visuals.chrome]
 
         let node = SCNNode(geometry: sphere)
         node.simdWorldPosition = pos
+        node.addParticleSystem(Visuals.ballTrail())
         let body = SCNPhysicsBody(type: .dynamic, shape: SCNPhysicsShape(geometry: sphere))
         body.mass = 0.3
-        body.categoryBitMask = 0
-        body.collisionBitMask = 0
+        body.categoryBitMask = Category.ball
+        body.collisionBitMask = Category.floor
+        body.restitution = 0.75
+        body.friction = 0.3
+        body.rollingFriction = 0.02
+        body.damping = 0.02
+        body.continuousCollisionDetectionThreshold = CGFloat(ballRadius)
         body.isAffectedByGravity = true
-        body.velocity = SCNVector3(dir * 9 + SIMD3<Float>(0, 0.8, 0))
+        body.velocity = SCNVector3(dir * 9 + V3(0, 0.8, 0))
         node.physicsBody = body
         sceneView.scene.rootNode.addChildNode(node)
         balls.append(Ball(node: node, born: CACurrentMediaTime()))
@@ -228,28 +379,42 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
 
     func startGame() {
         clearAll()
+        if floorHeights.isEmpty, let cam = cameraTransform {
+            estimatedFloorY = cam.columns.3.y - 1.4
+            applyFloor()
+        }
         ballCount = 25
         score = 0
+        streak = 0
+        multiplier = 1
         spawnTimer = 0.5
         running = true
         message.text = nil
+        setTrackingGrids(visible: false)
         updateHUD()
     }
 
     func gameOver() {
         running = false
-        message.text = "GAME OVER\nScore: \(score)\n\nTap to play again"
+        message.text = "GAME OVER\n\nScore \(score)\n\nTap to play again"
+        setTrackingGrids(visible: true)
+    }
+
+    func setTrackingGrids(visible: Bool) {
+        sceneView.scene.rootNode.enumerateChildNodes { node, _ in
+            guard node.name == "grid" else { return }
+            node.isHidden = !visible
+        }
     }
 
     func clearAll() {
-        panes.forEach { $0.node.removeFromParentNode() }
-        crystals.forEach { $0.node.removeFromParentNode() }
+        obstacles.forEach { $0.root.removeFromParentNode() }
         balls.forEach { $0.node.removeFromParentNode() }
-        panes.removeAll(); crystals.removeAll(); balls.removeAll()
+        obstacles.removeAll(); balls.removeAll()
     }
 
     func updateHUD() {
-        hud.text = "● \(ballCount)    ★ \(score)"
+        panel.update(balls: ballCount, multiplier: multiplier, score: score)
     }
 
     // MARK: Spawning
@@ -258,58 +423,30 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
 
     func spawnObstacle() {
         guard let cam = cameraTransform else { return }
-        let camPos = SIMD3<Float>(cam.columns.3.x, cam.columns.3.y, cam.columns.3.z)
-        var forward = -SIMD3<Float>(cam.columns.2.x, cam.columns.2.y, cam.columns.2.z)
+        let camPos = V3(cam.columns.3.x, cam.columns.3.y, cam.columns.3.z)
+        var forward = -V3(cam.columns.2.x, cam.columns.2.y, cam.columns.2.z)
         forward.y = 0
-        if simd_length(forward) < 0.01 { forward = SIMD3<Float>(0, 0, -1) }
+        if simd_length(forward) < 0.01 { forward = V3(0, 0, -1) }
         forward = simd_normalize(forward)
-        let right = simd_normalize(simd_cross(forward, SIMD3<Float>(0, 1, 0)))
+        let right = simd_normalize(simd_cross(forward, V3(0, 1, 0)))
 
-        let lateral = Float.random(in: -0.7...0.7)
-        let vertical = Float.random(in: -0.35...0.35)
-        let pos = camPos + forward * spawnDistance + right * lateral + SIMD3<Float>(0, vertical, 0)
+        let o = Obstacle.random(score: score)
+        let lateral = Float.random(in: -0.8...0.8), vertical = Float.random(in: -0.4...0.35)
+        var pos: V3 = camPos + forward * spawnDistance
+        pos += right * lateral + V3(0, vertical, 0)
+        if let fy = floorY { pos.y = max(pos.y, fy + o.radius + 0.12) }
         // Aim at where the player is standing now, with a little scatter so some can be dodged.
-        let target = camPos + right * Float.random(in: -0.3...0.3)
-        let speed = min(0.35 + Float(score) * 0.012, 0.95)
-        let velocity = simd_normalize(target - pos) * speed
+        var target: V3 = camPos + right * Float.random(in: -0.3...0.3)
+        target.y = max(target.y, pos.y - 0.3)
+        let speed = min(0.35 + Float(score) * 0.008, 0.95)
+        o.velocity = simd_normalize(target - pos) * speed
 
-        if Float.random(in: 0...1) < 0.2 {
-            spawnCrystal(at: pos, velocity: velocity)
-        } else {
-            spawnPane(at: pos, facing: camPos, velocity: velocity)
-        }
-    }
-
-    func spawnPane(at pos: SIMD3<Float>, facing camPos: SIMD3<Float>, velocity: SIMD3<Float>) {
-        let w = Float.random(in: 0.3...0.7)
-        let h = Float.random(in: 0.3...0.7)
-        let t = Float.random(in: 0.08...0.2)
-        let node = Visuals.glassBlock(width: w, height: h, depth: t)
-        node.simdWorldPosition = pos
-        node.simdLook(at: SIMD3<Float>(camPos.x, pos.y, camPos.z))
-        node.opacity = 0
-        node.runAction(.fadeIn(duration: 0.4))
-        sceneView.scene.rootNode.addChildNode(node)
-        panes.append(Pane(node: node, size: SIMD2(w, h), thickness: t, velocity: velocity))
-    }
-
-    func spawnCrystal(at pos: SIMD3<Float>, velocity: SIMD3<Float>) {
-        let geo = SCNPyramid(width: 0.12, height: 0.18, length: 0.12)
-        let m = SCNMaterial()
-        m.lightingModel = .physicallyBased
-        m.diffuse.contents = UIColor(red: 0.2, green: 0.6, blue: 1.0, alpha: 1)
-        m.emission.contents = UIColor(red: 0.05, green: 0.25, blue: 0.6, alpha: 1)
-        m.metalness.contents = 0.3
-        m.roughness.contents = 0.1
-        geo.materials = [m]
-        let pyr = SCNNode(geometry: geo)
-        pyr.position = SCNVector3(0, -0.09, 0)
-        let node = SCNNode()
-        node.addChildNode(pyr)
-        node.simdWorldPosition = pos
-        node.runAction(.repeatForever(.rotateBy(x: 0, y: .pi * 2, z: 0, duration: 2)))
-        sceneView.scene.rootNode.addChildNode(node)
-        crystals.append(Crystal(node: node, velocity: velocity))
+        o.root.simdWorldPosition = pos
+        o.root.simdLook(at: V3(camPos.x, pos.y, camPos.z))
+        o.root.opacity = 0
+        o.root.runAction(.fadeIn(duration: 0.5))
+        sceneView.scene.rootNode.addChildNode(o.root)
+        obstacles.append(o)
     }
 
     // MARK: Game loop
@@ -318,159 +455,214 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         let now = link.timestamp
         let dt = lastTime == 0 ? 0 : Float(min(now - lastTime, 0.05))
         lastTime = now
-        guard running, let cam = cameraTransform else { return }
-        let camPos = SIMD3<Float>(cam.columns.3.x, cam.columns.3.y, cam.columns.3.z)
+        configureCameraIfNeeded()
+        guard let cam = cameraTransform else { return }
+        let camPos = V3(cam.columns.3.x, cam.columns.3.y, cam.columns.3.z)
 
-        // Spawn
+        // The floor grid follows you, snapped to its cells so the lines stay put in the room.
+        if let fy = floorY {
+            let c = Visuals.gridCell
+            floorGrid.simdPosition = V3((camPos.x / c).rounded() * c, fy + 0.003, (camPos.z / c).rounded() * c)
+        }
+
+        // Balls live on after the game ends so they can finish bouncing.
+        balls.removeAll { b in
+            let expired = now - b.born > 6 || b.node.presentation.simdWorldPosition.y < (floorY ?? -10) - 1
+            if expired {
+                b.node.runAction(.sequence([.fadeOut(duration: 0.3), .removeFromParentNode()]))
+            }
+            return expired
+        }
+
+        guard running else { return }
+
         spawnTimer -= dt
         if spawnTimer <= 0 {
             spawnObstacle()
-            spawnTimer = max(0.8, 1.9 - Float(score) * 0.025)
+            spawnTimer = max(0.9, 2.0 - Float(score) * 0.015)
         }
 
-        // Move obstacles
-        for p in panes {
-            p.node.simdWorldPosition += p.velocity * dt
-            p.traveled += simd_length(p.velocity) * dt
-        }
-        for c in crystals {
-            c.node.simdWorldPosition += c.velocity * dt
-            c.traveled += simd_length(c.velocity) * dt
+        for o in obstacles {
+            o.root.simdWorldPosition += o.velocity * dt
+            o.traveled += simd_length(o.velocity) * dt
+            if o.spinRate != 0 { o.root.simdLocalRotate(by: simd_quatf(angle: o.spinRate * dt, axis: o.spinAxis)) }
         }
 
-        // Ball vs glass / crystal
+        // Ball vs glass
         for ball in balls {
             let pos = ball.node.presentation.simdWorldPosition
-            for p in panes where segmentHitsPane(ball.lastPos, pos, pane: p, radius: ballRadius) {
-                let v = ball.node.physicsBody.map { SIMD3<Float>($0.velocity) } ?? .zero
-                shatter(p, impulseDir: simd_length(v) > 0.01 ? simd_normalize(v) : .zero)
-                score += 1
-                haptic.impactOccurred()
-            }
-            for c in crystals where distancePointToSegment(c.node.simdWorldPosition, ball.lastPos, pos) < ballRadius + 0.1 {
-                collectCrystal(c)
+            for o in obstacles where !o.broken {
+                for part in o.parts {
+                    let a = part.node.simdConvertPosition(ball.lastPos, from: nil)
+                    let b = part.node.simdConvertPosition(pos, from: nil)
+                    let r = V3(repeating: ballRadius)
+                    guard let hitLocal = segmentHitsBox(a, b, lo: part.lo - r, hi: part.hi + r) else { continue }
+                    let v = ball.node.physicsBody.map { V3($0.velocity) } ?? .zero
+                    let dir = simd_length(v) > 0.01 ? simd_normalize(v) : simd_normalize(pos - ball.lastPos)
+                    smash(o, hitPart: part, impactWorld: part.node.simdConvertPosition(hitLocal, to: nil), dir: dir)
+                    awardSmash(o)
+                    break
+                }
             }
             ball.lastPos = pos
         }
 
         // Glass vs player
-        for p in panes {
-            let local = p.node.simdConvertPosition(camPos, from: nil)
-            if let last = p.lastCamLocal,
-               segmentHitsBox(last, local, size: p.size, thickness: p.thickness, radius: 0.08) {
-                playerHit(by: p)
+        for o in obstacles where !o.broken && o.kind != .bonus {
+            for part in o.parts {
+                let local = part.node.simdConvertPosition(camPos, from: nil)
+                defer { part.lastCamLocal = local }
+                let r = V3(repeating: 0.08)
+                if let last = part.lastCamLocal, segmentHitsBox(last, local, lo: part.lo - r, hi: part.hi + r) != nil {
+                    playerHit(by: o, part: part, camPos: camPos)
+                    break
+                }
             }
-            p.lastCamLocal = local
         }
 
-        // Cleanup
         let maxTravel = spawnDistance + 2.0
-        for p in panes where p.traveled > maxTravel { removePane(p) }
-        crystals.removeAll { c in
-            if c.traveled > maxTravel { c.node.removeFromParentNode(); return true }
-            return false
+        for o in obstacles where o.traveled > maxTravel && !o.broken {
+            o.broken = true
+            o.root.runAction(.sequence([.fadeOut(duration: 0.3), .removeFromParentNode()]))
         }
-        balls.removeAll { b in
-            if now - b.born > 3.5 { b.node.removeFromParentNode(); return true }
-            return false
-        }
-
-        updateHUD()
+        obstacles.removeAll { $0.broken }
     }
 
     // MARK: Collision helpers
 
-    func segmentHitsPane(_ a: SIMD3<Float>, _ b: SIMD3<Float>, pane: Pane, radius: Float) -> Bool {
-        guard pane.node.parent != nil else { return false }
-        let la = pane.node.simdConvertPosition(a, from: nil)
-        let lb = pane.node.simdConvertPosition(b, from: nil)
-        return segmentHitsBox(la, lb, size: pane.size, thickness: pane.thickness, radius: radius)
-    }
-
-    /// Segment in the box's local space vs a thin box centered at origin, thin along z.
-    func segmentHitsBox(_ a: SIMD3<Float>, _ b: SIMD3<Float>, size: SIMD2<Float>, thickness: Float, radius: Float) -> Bool {
-        let halfT = thickness / 2 + radius
-        if min(a.z, b.z) > halfT || max(a.z, b.z) < -halfT { return false }
-        let s: Float = abs(a.z - b.z) > 1e-5 ? simd_clamp(a.z / (a.z - b.z), 0, 1) : 0
-        let hit = a + (b - a) * s
-        return abs(hit.x) <= size.x / 2 + radius && abs(hit.y) <= size.y / 2 + radius
-    }
-
-    func distancePointToSegment(_ p: SIMD3<Float>, _ a: SIMD3<Float>, _ b: SIMD3<Float>) -> Float {
-        let ab = b - a
-        let len2 = simd_length_squared(ab)
-        let t = len2 > 1e-8 ? simd_clamp(simd_dot(p - a, ab) / len2, 0, 1) : 0
-        return simd_distance(p, a + ab * t)
-    }
-
-    // MARK: Effects
-
-    func removePane(_ p: Pane) {
-        p.node.removeFromParentNode()
-        panes.removeAll { $0 === p }
-    }
-
-    func shatter(_ p: Pane, impulseDir: SIMD3<Float>) {
-        let cols = 3, rows = 3, layers = 2
-        let cw = p.size.x / Float(cols), ch = p.size.y / Float(rows), cd = p.thickness / Float(layers)
-        let mat = Visuals.glassMaterial()
-        let root = sceneView.scene.rootNode
-        let center = p.node.simdWorldPosition
-        for i in 0..<cols { for j in 0..<rows { for k in 0..<layers {
-            let sw = cw * .random(in: 0.55...0.95), sh = ch * .random(in: 0.55...0.95), sd = cd * .random(in: 0.6...0.95)
-            let geo = SCNBox(width: CGFloat(sw), height: CGFloat(sh), length: CGFloat(sd), chamferRadius: 0.003)
-            geo.materials = [mat]
-            let chunk = SCNNode(geometry: geo)
-            chunk.addChildNode(Visuals.edgeFrame(width: sw, height: sh, depth: sd, thickness: 0.003))
-            let localPos = SIMD3<Float>(-p.size.x / 2 + cw * (Float(i) + 0.5),
-                                        -p.size.y / 2 + ch * (Float(j) + 0.5),
-                                        -p.thickness / 2 + cd * (Float(k) + 0.5))
-            chunk.simdWorldTransform = p.node.simdWorldTransform
-            chunk.simdWorldPosition = p.node.simdConvertPosition(localPos, to: nil)
-            let body = SCNPhysicsBody(type: .dynamic, shape: SCNPhysicsShape(geometry: geo))
-            body.mass = 0.05
-            body.categoryBitMask = 0
-            body.collisionBitMask = 0
-            let outward = chunk.simdWorldPosition - center
-            let jitter = SIMD3<Float>(.random(in: -1...1), .random(in: -0.3...1.5), .random(in: -1...1))
-            let push: SIMD3<Float> = impulseDir * Float.random(in: 1.5...3.5)
-            let spread: SIMD3<Float> = outward * Float(5) + jitter * Float(0.7)
-            body.velocity = SCNVector3(push + spread)
-            body.angularVelocity = SCNVector4(Float.random(in: -1...1), Float.random(in: -1...1),
-                                              Float.random(in: -1...1), Float.random(in: 4...12))
-            chunk.physicsBody = body
-            root.addChildNode(chunk)
-            chunk.runAction(.sequence([.wait(duration: 1.0), .fadeOut(duration: 0.7), .removeFromParentNode()]))
-        } } }
-
-        // Burst of sparks filling the block's volume.
-        if let shape = p.node.geometry {
-            let sparks = SCNNode()
-            sparks.simdWorldTransform = p.node.simdWorldTransform
-            sparks.addParticleSystem(Visuals.shatterSparks(in: shape))
-            root.addChildNode(sparks)
-            sparks.runAction(.sequence([.wait(duration: 1.5), .removeFromParentNode()]))
+    /// Segment vs axis-aligned box (slab test). Returns the entry point, or nil on a miss.
+    func segmentHitsBox(_ a: V3, _ b: V3, lo: V3, hi: V3) -> V3? {
+        let d = b - a
+        var t0: Float = 0, t1: Float = 1
+        for i in 0..<3 {
+            if abs(d[i]) < 1e-7 {
+                if a[i] < lo[i] || a[i] > hi[i] { return nil }
+            } else {
+                var ta = (lo[i] - a[i]) / d[i], tb = (hi[i] - a[i]) / d[i]
+                if ta > tb { swap(&ta, &tb) }
+                t0 = max(t0, ta); t1 = min(t1, tb)
+                if t0 > t1 { return nil }
+            }
         }
-        removePane(p)
+        return a + d * t0
     }
 
-    func collectCrystal(_ c: Crystal) {
-        c.node.removeAllActions()
-        c.node.runAction(.sequence([
-            .group([.scale(to: 2.0, duration: 0.2), .fadeOut(duration: 0.2)]),
-            .removeFromParentNode(),
-        ]))
-        crystals.removeAll { $0 === c }
-        ballCount += 3
-        haptic.impactOccurred(intensity: 0.6)
+    // MARK: Smashing
+
+    func awardSmash(_ o: Obstacle) {
+        if o.kind == .bonus {
+            ballCount += 3
+            haptic.impactOccurred(intensity: 0.6)
+        } else {
+            score += o.points * multiplier
+            streak += 1
+            if streak % 8 == 0 && multiplier < 5 {
+                multiplier += 1
+                panel.pulseMultiplier()
+            }
+            haptic.impactOccurred()
+        }
+        updateHUD()
     }
 
-    func playerHit(by p: Pane) {
-        shatter(p, impulseDir: .zero)
+    func smash(_ o: Obstacle, hitPart: GlassPart?, impactWorld: V3, dir: V3) {
+        o.broken = true
+        let root = sceneView.scene.rootNode
+        let budget: Float = liveShards > 220 ? 0.35 : (liveShards > 120 ? 0.65 : 1)
+        for part in o.parts {
+            let primary = part === hitPart
+            let impactLocal = simd_clamp(part.node.simdConvertPosition(impactWorld, from: nil), part.lo, part.hi)
+            let dirLocal = part.node.simdConvertVector(dir, from: nil)
+            let sizeFactor = simd_clamp(part.mesh.extent / 0.7, 0.4, 1.3)
+            let total = max(3, Int(Float(primary ? 22 : 9) * sizeFactor * budget))
+            let pieces = part.mesh.fracture(impact: impactLocal, direction: dirLocal,
+                                            radial: primary ? 4 : 2, total: total)
+            spawnShards(pieces, from: part.node, material: o.material, impactWorld: impactWorld,
+                        dir: dir, inherit: o.velocity)
+        }
+
+        let fx = SCNNode()
+        fx.simdWorldPosition = impactWorld
+        let tint = o.kind == .bonus ? UIColor(red: 0.85, green: 0.75, blue: 1, alpha: 1)
+                                    : UIColor(red: 0.7, green: 0.95, blue: 1, alpha: 1)
+        fx.addParticleSystem(Visuals.splinterBurst(count: Int(140 * budget), colliders: [floorCollider], color: tint))
+        fx.addParticleSystem(Visuals.impactSparks())
+        root.addChildNode(fx)
+        fx.runAction(.sequence([.wait(duration: 2.5), .removeFromParentNode()]))
+        let flashNode = Visuals.impactFlash(size: 0.5)
+        flashNode.simdWorldPosition = impactWorld
+        root.addChildNode(flashNode)
+
+        o.root.removeFromParentNode()
+    }
+
+    func spawnShards(_ pieces: [ConvexMesh], from part: SCNNode, material: SCNMaterial,
+                     impactWorld: V3, dir: V3, inherit: V3) {
+        let root = sceneView.scene.rootNode
+        let partRotation = part.simdWorldOrientation
+        for piece in pieces {
+            let c = piece.centroid
+            let local = piece.translated(by: -c)
+            let geo = local.geometry([material])
+            let node = SCNNode(geometry: geo)
+            node.castsShadow = false
+            node.simdWorldOrientation = partRotation
+            node.simdWorldPosition = part.simdConvertPosition(c, to: nil)
+            node.addChildNode(SCNNode(geometry: local.edgeLines(Visuals.shardEdge)))
+
+            let size = local.extent
+            let body = SCNPhysicsBody(type: .dynamic, shape: SCNPhysicsShape(geometry: geo, options: [
+                .type: SCNPhysicsShape.ShapeType.convexHull,
+                .collisionMargin: 0.002,
+            ]))
+            body.mass = CGFloat(max(0.01, size * 0.2))
+            body.categoryBitMask = Category.shard
+            body.collisionBitMask = Category.floor
+            body.restitution = 0.3
+            body.friction = 0.7
+            body.rollingFriction = 0.2
+            body.angularDamping = 0.15
+
+            let wp = node.simdWorldPosition
+            let away = wp - impactWorld
+            let dist = simd_length(away)
+            let outward = dist > 1e-4 ? away / dist : ConvexMesh.randomUnit()
+            let near: Float = 1 / (1 + dist * 5)
+            let push: Float = 3.2 * near * Float.random(in: 0.6...1.2)
+            let spread: Float = Float.random(in: 0.5...1.8) * near + 0.25
+            let lift = V3(0, Float.random(in: 0...0.8), 0)
+            var v: V3 = dir * push
+            v += outward * spread
+            v += lift + inherit
+            body.velocity = SCNVector3(v)
+            let spin = ConvexMesh.randomUnit()
+            let spinSpeed: Float = Float.random(in: 3...14) / (1 + size * 4)
+            body.angularVelocity = SCNVector4(spin.x, spin.y, spin.z, spinSpeed)
+            node.physicsBody = body
+
+            root.addChildNode(node)
+            liveShards += 1
+            node.runAction(.sequence([
+                .wait(duration: .random(in: 2.2...3.4)),
+                .fadeOut(duration: 0.6),
+                .removeFromParentNode(),
+            ])) { [weak self] in
+                DispatchQueue.main.async { self?.liveShards -= 1 }
+            }
+        }
+    }
+
+    func playerHit(by o: Obstacle, part: GlassPart, camPos: V3) {
+        let center = part.node.simdConvertPosition((part.lo + part.hi) / 2, to: nil)
+        let toward = simd_length(o.velocity) > 1e-4 ? simd_normalize(o.velocity) : .zero
+        smash(o, hitPart: part, impactWorld: center, dir: toward)
         ballCount = max(0, ballCount - 10)
+        streak = 0
+        multiplier = 1
         heavyHaptic.impactOccurred()
         flash.alpha = 1
         UIView.animate(withDuration: 0.5) { self.flash.alpha = 0 }
+        panel.damage()
         updateHUD()
         if ballCount <= 0 { gameOver() }
     }
