@@ -25,7 +25,7 @@ final class Ball {
 
 // MARK: - View controller
 
-final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDelegate {
+final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDelegate, SCNPhysicsContactDelegate {
     let sceneView = ARSCNView()
     let panel = ScorePanel()
     let message = UILabel()
@@ -45,6 +45,10 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
     var spawnTimer: Float = 0
     var displayLink: CADisplayLink?
     var liveShards = 0
+    let sound = SoundEngine()
+    var lastContactSound: [ObjectIdentifier: CFTimeInterval] = [:]
+    var tinkWindowStart: CFTimeInterval = 0
+    var tinksInWindow = 0
 
     // Floor: lowest detected horizontal plane, or an estimate until one is found.
     var floorHeights: [UUID: Float] = [:]
@@ -75,6 +79,7 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         sceneView.session.delegate = self
         sceneView.delegate = self
         sceneView.scene.physicsWorld.gravity = SCNVector3(0, -6.0, 0)
+        sceneView.scene.physicsWorld.contactDelegate = self
         view.addSubview(sceneView)
         setupLighting()
         setupFloor()
@@ -346,6 +351,7 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
             }
             throwBall(from: origin + d * 0.15, dir: d)
         }
+        sound.play("throw", at: origin + dir * 0.4, volume: 0.45, reverb: 0.05)
         ballCount -= 1
         updateHUD()
         if ballCount <= 0 { gameOver() }
@@ -368,6 +374,7 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         body.rollingFriction = 0.02
         body.damping = 0.02
         body.continuousCollisionDetectionThreshold = CGFloat(ballRadius)
+        body.contactTestBitMask = Category.floor
         body.isAffectedByGravity = true
         body.velocity = SCNVector3(dir * 9 + V3(0, 0.8, 0))
         node.physicsBody = body
@@ -458,6 +465,7 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         configureCameraIfNeeded()
         guard let cam = cameraTransform else { return }
         let camPos = V3(cam.columns.3.x, cam.columns.3.y, cam.columns.3.z)
+        sound.setListener(cam)
 
         // The floor grid follows you, snapped to its cells so the lines stay put in the room.
         if let fy = floorY {
@@ -553,12 +561,17 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         if o.kind == .bonus {
             ballCount += 3
             haptic.impactOccurred(intensity: 0.6)
+            sound.play("bonus", at: o.root.simdWorldPosition, volume: 0.9, reverb: 0.35)
         } else {
             score += o.points * multiplier
             streak += 1
             if streak % 8 == 0 && multiplier < 5 {
                 multiplier += 1
                 panel.pulseMultiplier()
+                if let cam = cameraTransform {
+                    let ahead = cam * SIMD4<Float>(0, 0, -0.5, 1)
+                    sound.play("multiplier", at: V3(ahead.x, ahead.y, ahead.z), volume: 0.8, pitch: 1, reverb: 0.2)
+                }
             }
             haptic.impactOccurred()
         }
@@ -567,6 +580,7 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
 
     func smash(_ o: Obstacle, hitPart: GlassPart?, impactWorld: V3, dir: V3) {
         o.broken = true
+        playShatterSound(o, at: impactWorld)
         let root = sceneView.scene.rootNode
         let budget: Float = liveShards > 220 ? 0.35 : (liveShards > 120 ? 0.65 : 1)
         for part in o.parts {
@@ -618,6 +632,7 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
             body.mass = CGFloat(max(0.01, size * 0.2))
             body.categoryBitMask = Category.shard
             body.collisionBitMask = Category.floor
+            body.contactTestBitMask = Category.floor
             body.restitution = 0.3
             body.friction = 0.7
             body.rollingFriction = 0.2
@@ -652,10 +667,66 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         }
     }
 
+    // MARK: Sound
+
+    func playShatterSound(_ o: Obstacle, at p: V3) {
+        switch o.kind {
+        case .bonus:
+            sound.play("tink", at: p, volume: 1, pitch: 1.25)
+        case .pane:
+            sound.play("shatter", at: p, volume: 0.9, pitch: 1.05)
+        case .diamond:
+            sound.play("shatter", at: p, volume: 1, pitch: 0.92)
+        case .cluster, .tunnel:
+            // Big obstacles: two overlapping breaks for a fuller, longer crash.
+            sound.play("shatter", at: p, volume: 1, pitch: 0.9)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) {
+                self.sound.play("shatter", at: p + V3(0.15, 0, 0), volume: 0.75, pitch: 1.1)
+            }
+        }
+    }
+
+    // Physics thread: balls and shards hitting the floor.
+    func physicsWorld(_ world: SCNPhysicsWorld, didBegin contact: SCNPhysicsContact) {
+        let other = contact.nodeA === floorCollider ? contact.nodeB : contact.nodeA
+        guard let cat = other.physicsBody?.categoryBitMask else { return }
+        let impulse = Float(contact.collisionImpulse)
+        let p = V3(contact.contactPoint)
+        let size: Float = {
+            let (lo, hi) = other.boundingBox
+            return simd_distance(V3(lo), V3(hi))
+        }()
+        DispatchQueue.main.async { self.contactSound(node: other, category: cat, impulse: impulse, at: p, size: size) }
+    }
+
+    func contactSound(node: SCNNode, category: Int, impulse: Float, at p: V3, size: Float) {
+        let now = CACurrentMediaTime()
+        let id = ObjectIdentifier(node)
+        if let last = lastContactSound[id], now - last < 0.07 { return }
+        if category == Category.ball {
+            guard impulse > 0.06 else { return }
+            lastContactSound[id] = now
+            sound.play("bounce", at: p, volume: min(1, 0.15 + impulse / 1.6), pitch: 1, reverb: 0.2)
+        } else if category == Category.shard {
+            guard impulse > 0.004 else { return }
+            if now - tinkWindowStart > 0.1 { tinkWindowStart = now; tinksInWindow = 0 }
+            guard tinksInWindow < 6 else { return }
+            tinksInWindow += 1
+            lastContactSound[id] = now
+            let pitch = simd_clamp(1.35 - size * 1.6, 0.7, 1.45)   // small shards ring higher
+            sound.play("tink", at: p, volume: min(1, 0.1 + impulse / 0.2) * 0.75, pitch: pitch,
+                       reverb: 0.2, essential: false)
+        }
+        if lastContactSound.count > 400 {
+            lastContactSound = lastContactSound.filter { now - $0.value < 1 }
+        }
+    }
+
     func playerHit(by o: Obstacle, part: GlassPart, camPos: V3) {
         let center = part.node.simdConvertPosition((part.lo + part.hi) / 2, to: nil)
         let toward = simd_length(o.velocity) > 1e-4 ? simd_normalize(o.velocity) : .zero
         smash(o, hitPart: part, impactWorld: center, dir: toward)
+        sound.play("crash", at: camPos + V3(0, -0.1, 0), volume: 1, reverb: 0.3)
         ballCount = max(0, ballCount - 10)
         streak = 0
         multiplier = 1
