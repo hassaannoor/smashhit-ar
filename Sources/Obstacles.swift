@@ -45,6 +45,11 @@ final class Obstacle {
     var swingPhase: Float = 0
     /// Only the part that was hit breaks; the rest keeps coming.
     var breaksPiecewise = false
+    /// Which screen edge is warning about this obstacle, while it is out of sight.
+    var warningSide: Threat.Side?
+
+    /// Roughly the middle of the obstacle, in world space.
+    var center: V3 { root.simdWorldPosition + V3(0, standsOnFloor ? 0.8 : -pivotHeight, 0) }
 
     init(kind: Kind, palette: Palette) { self.kind = kind; self.palette = palette }
 

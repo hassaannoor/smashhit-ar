@@ -35,6 +35,8 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
     let ghostCount = UILabel()
     let gameOverView = GameOverView()
     let cracks = CrackOverlay()
+    let blindSpots = BlindSpotView()
+    var spawnCount = 0
     var gameOverAt: CFTimeInterval = 0
     let restartDelay = 2.0      // so frantic last taps don't skip the game-over screen
     let stageGlow = EdgeGlow(borderWidth: 0)
@@ -110,6 +112,11 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         dangerGlow.depth = 70
         dangerGlow.setColor(ScorePanel.danger, strength: 0.75)
         dangerGlow.alpha = 0
+
+        blindSpots.frame = view.bounds
+        blindSpots.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        blindSpots.onAppear = { [weak self] in self?.lightHaptic.impactOccurred() }
+        view.addSubview(blindSpots)
 
         flash.frame = view.bounds
         flash.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -467,6 +474,8 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         message.text = nil
         gameOverView.hide()
         cracks.clear()
+        blindSpots.clear()
+        spawnCount = 0
         cracks.healsOverTime = true
         dangerGlow.layer.removeAllAnimations()
         dangerGlow.alpha = 0
@@ -581,6 +590,7 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         running = false
         gameOverAt = CACurrentMediaTime()
         cracks.healsOverTime = false
+        blindSpots.clear()
         updateAlert(0)
         banner.layer.removeAllAnimations()
         banner.alpha = 0
@@ -628,6 +638,17 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         forward.y = 0
         if simd_length(forward) < 0.01 { forward = V3(0, 0, -1) }
         forward = simd_normalize(forward)
+
+        // Some obstacles start out of sight, to either side or slightly behind. BlindSpotView warns of them.
+        let hidden = obstacles.filter { $0.warningSide != nil }.count
+        spawnCount += 1
+        let blind = spawnCount > 2 && hidden < Stage.maxBlind(index: stageIndex)
+            && Float.random(in: 0...1) < Stage.blindChance(index: stageIndex)
+        if blind {
+            let turn = Float.random(in: Stage.blindAngle(index: stageIndex)) * (Bool.random() ? 1 : -1)
+            forward = simd_quatf(angle: turn, axis: V3(0, 1, 0)).act(forward)
+            spawnTimer += 0.6                    // time to turn round
+        }
         let right = simd_normalize(simd_cross(forward, V3(0, 1, 0)))
 
         let progress = min(stageTime / Stage.duration, 1)
@@ -698,8 +719,8 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
 
         spawnTimer -= dt
         if spawnTimer <= 0 {
-            spawnObstacle()
             spawnTimer = Stage.interval(index: stageIndex, progress: min(stageTime / Stage.duration, 1))
+            spawnObstacle()
         }
 
         for o in obstacles { o.advance(dt) }
@@ -742,6 +763,21 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
             o.root.runAction(.sequence([.fadeOut(duration: 0.3), .removeFromParentNode()]))
         }
         obstacles.removeAll { $0.broken }
+        if running { updateBlindSpots(dt) }
+    }
+
+    /// Works out which obstacles are heading for the player from outside the screen.
+    func updateBlindSpots(_ dt: Float) {
+        guard let pov = sceneView.pointOfView, let m = pov.camera?.projectionTransform, m.m11 > 0, m.m22 > 0 else { return }
+        var threats: [(threat: Threat, gem: UIColor?)] = []
+        for o in obstacles {
+            let t = Threat.evaluate(position: pov.simdConvertPosition(o.center, from: nil),
+                                    velocity: pov.simdConvertVector(o.velocity, from: nil),
+                                    tanH: 1 / Float(m.m11), tanV: 1 / Float(m.m22), previous: o.warningSide)
+            o.warningSide = t?.side
+            if let t = t { threats.append((t, o.kind == .bonus ? o.palette.gemColor : nil)) }
+        }
+        blindSpots.update(threats, dt: CGFloat(dt))
     }
 
     // MARK: Collision helpers

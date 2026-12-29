@@ -69,6 +69,12 @@ struct Stage {
     static func speed(index: Int, progress: Float) -> Float { min(0.38 + (Float(index) + progress) * 0.07, 1.05) }
     static func interval(index: Int, progress: Float) -> Float { max(1.0, 2.0 - (Float(index) + progress) * 0.12) }
 
+    /// Chance that an obstacle comes from outside the player's view, how far round it may start
+    /// (radians from straight ahead), and how many may be out there at once.
+    static func blindChance(index: Int) -> Float { min(0.35 + Float(index) * 0.05, 0.6) }
+    static func blindAngle(index: Int) -> ClosedRange<Float> { 0.75...min(1.2 + Float(index) * 0.2, 2.2) }
+    static func maxBlind(index: Int) -> Int { index == 0 ? 1 : 2 }
+
     func makeObstacle() -> Obstacle {
         if Float.random(in: 0...1) < 0.2 { return Obstacle.make(.bonus, palette) }
         var r = Float.random(in: 0..<mix.reduce(0) { $0 + $1.1 })
