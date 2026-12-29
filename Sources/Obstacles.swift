@@ -1,4 +1,4 @@
-// Obstacle types: panes, diamonds, crystal clusters, tunnel frames, rotors, pillars, pendulums,
+// Obstacle types: satellites, stars, snowflakes, gyroscopes, panes, diamonds, crystal clusters, tunnel frames, rotors, pillars, pendulums,
 // orbits, lattices and bonus gems. Which ones appear depends on the stage (see Stages.swift).
 // Every breakable piece is a GlassPart backed by a ConvexMesh so it can be fractured on impact.
 
@@ -22,7 +22,10 @@ final class GlassPart {
 }
 
 final class Obstacle {
-    enum Kind { case pane, diamond, cluster, tunnel, rotor, pillars, pendulum, orbit, lattice, bonus }
+    enum Kind {
+        case satellite, star, snowflake, gyro
+        case pane, diamond, cluster, tunnel, rotor, pillars, pendulum, orbit, lattice, bonus
+    }
 
     let kind: Kind
     let root = SCNNode()
@@ -69,7 +72,7 @@ final class Obstacle {
     var points: Int {
         switch kind {
         case .pane, .lattice: return 1       // lattice: per pane broken
-        case .diamond, .pillars: return 2
+        case .diamond, .pillars, .satellite, .star, .snowflake, .gyro: return 2
         case .cluster, .tunnel, .rotor, .pendulum, .orbit: return 3
         case .bonus: return 0
         }
@@ -97,6 +100,10 @@ final class Obstacle {
     static func make(_ kind: Kind, _ palette: Palette) -> Obstacle {
         let o = Obstacle(kind: kind, palette: palette)
         switch kind {
+        case .satellite: o.buildSatellite()
+        case .star: o.buildStar()
+        case .snowflake: o.buildSnowflake()
+        case .gyro: o.buildGyro()
         case .pane: o.buildPane()
         case .diamond: o.buildDiamond()
         case .cluster: o.buildCluster()
@@ -115,6 +122,97 @@ final class Obstacle {
         var t = simd_float4x4(q)
         t.columns.3 = SIMD4(p, 1)
         return t
+    }
+
+    private static func roll(_ a: Float) -> simd_quatf { simd_quatf(angle: a, axis: V3(0, 0, 1)) }
+
+    /// A crystal satellite: a pointed body, wings of hexagonal mirrors and an antenna, slowly rolling.
+    private func buildSatellite() {
+        addPart(.crystal(radius: 0.085, length: 0.2, tip: 0.11, baseTip: 0.07), hitShrink: 0.95)
+        let r: Float = 0.105
+        let hex = (0..<6).map { i -> SIMD2<Float> in
+            let a = Float(i) / 6 * 2 * .pi
+            return SIMD2(cos(a), sin(a)) * r
+        }
+        // Honeycomb: each wing is one mirror by the body and two beyond it.
+        let dx = r * 1.56, dy = r * 0.9
+        for side: Float in [-1, 1] {
+            let x0 = side * 0.215
+            for p in [V3(x0, 0, 0), V3(x0 + side * dx, dy, 0), V3(x0 + side * dx, -dy, 0)] {
+                let tilt = simd_quatf(angle: side * 0.3, axis: V3(0, 1, 0))
+                addPart(.plate(hex, depth: 0.035), transform: Obstacle.at(p + V3(0, 0, -abs(p.x) * 0.25), tilt), edge: 0.005)
+            }
+        }
+        // Antenna and struts are only light; they do not collide.
+        let mast = V3(0, 0.32, 0)
+        root.addChildNode(Visuals.edgeBars([(V3(0, 0.2, 0), mast), (mast, V3(-0.05, 0.37, 0)), (mast, V3(0.05, 0.37, 0)),
+                                            (V3(-0.12, 0, 0), V3(0.12, 0, 0))],
+                                           thickness: 0.005, material: palette.edge))
+        spinAxis = simd_normalize(V3(0.12, 0.2, 1))
+        spinRate = .random(in: 0.35...0.6) * (Bool.random() ? 1 : -1)
+        radius = 0.45
+    }
+
+    /// A faceted star, turning like a wheel.
+    private func buildStar() {
+        let n = Bool.random() ? 5 : 6, s = Float.random(in: 0.36...0.46)
+        let half = Float.pi / Float(n)
+        for k in 0..<n {
+            addPart(.starPoint(length: s, inner: s * 0.45, half: half, depth: 0.17),
+                    transform: Obstacle.at(.zero, Obstacle.roll(Float(k) * 2 * half)), edge: 0.007, hitShrink: 0.85)
+        }
+        spinAxis = V3(0, 0, 1)
+        spinRate = .random(in: 0.7...1.2) * (Bool.random() ? 1 : -1)
+        radius = s
+    }
+
+    /// A giant ice crystal: six blades, each with a pair of barbs, around a hexagonal heart.
+    private func buildSnowflake() {
+        let l = Float.random(in: 0.34...0.42)
+        let blade: [SIMD2<Float>] = [SIMD2(0, l / 2), SIMD2(-0.034, l * 0.2), SIMD2(-0.02, -l / 2), SIMD2(0.02, -l / 2), SIMD2(0.034, l * 0.2)]
+        let b = l * 0.4
+        let barb: [SIMD2<Float>] = [SIMD2(0, b / 2), SIMD2(-0.022, 0), SIMD2(0, -b / 2), SIMD2(0.022, 0)]
+        for k in 0..<6 {
+            let a = Float(k) / 6 * 2 * .pi, q = Obstacle.roll(a)
+            addPart(.plate(blade, depth: 0.05), transform: Obstacle.at(q.act(V3(0, 0.07 + l / 2, 0)), q), edge: 0.005)
+            for side: Float in [-1, 1] {
+                let lean = Obstacle.roll(a + side * .pi / 3)
+                let foot = q.act(V3(0, 0.07 + l * 0.5, 0))
+                addPart(.plate(barb, depth: 0.035), transform: Obstacle.at(foot + lean.act(V3(0, b / 2 + 0.02, 0)), lean), edge: 0.004)
+            }
+        }
+        let heart = (0..<6).map { i -> SIMD2<Float> in
+            let a = Float(i) / 6 * 2 * .pi
+            return SIMD2(cos(a), sin(a)) * 0.085
+        }
+        addPart(.plate(heart, depth: 0.1, bevel: 0.55))
+        spinAxis = simd_normalize(V3(0, 0.12, 1))
+        spinRate = .random(in: 0.35...0.7) * (Bool.random() ? 1 : -1)
+        radius = l + 0.07
+    }
+
+    /// A glass ring turning about a crystal at its centre. The gap between them is real.
+    private func buildGyro() {
+        let n = 10, r: Float = 0.35, w: Float = 0.085
+        let half = Float.pi / Float(n)
+        let y0 = (r - w / 2) * cos(half), y1 = (r + w / 2) * cos(half), mid = (y0 + y1) / 2
+        let x0 = (r - w / 2) * sin(half) * 0.95, x1 = (r + w / 2) * sin(half) * 0.95
+        let segment: [SIMD2<Float>] = [SIMD2(-x0, y0 - mid), SIMD2(x0, y0 - mid), SIMD2(x1, y1 - mid), SIMD2(-x1, y1 - mid)]
+        for k in 0..<n {
+            let q = Obstacle.roll(Float(k) * 2 * half)
+            addPart(.plate(segment, depth: 0.09), transform: Obstacle.at(q.act(V3(0, mid, 0)), q), edge: 0.005)
+        }
+        addPart(.octahedron(V3(0.12, 0.19, 0.12)), edge: 0.007, hitShrink: 0.8)
+        // A thin ring of light crossing the glass one.
+        let ring = (0..<40).map { k -> V3 in
+            let a = Float(k) / 40 * 2 * .pi
+            return V3(0, cos(a), sin(a)) * (r - w)
+        }
+        root.addChildNode(Visuals.edgeBars((0..<40).map { (ring[$0], ring[($0 + 1) % 40]) },
+                                           thickness: 0.004, material: palette.edge))
+        spinAxis = simd_normalize(V3(0.35, 1, 0))
+        spinRate = .random(in: 0.8...1.3) * (Bool.random() ? 1 : -1)
+        radius = r + w / 2
     }
 
     private func buildPane() {

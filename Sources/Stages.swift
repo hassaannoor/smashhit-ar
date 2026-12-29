@@ -44,7 +44,7 @@ struct Stage {
     static let all: [Stage] = [
         Stage(name: "LOW ORBIT",
               palette: Palette(deep: V3(0.02, 0.28, 0.85), ice: V3(0.5, 0.93, 1.0), gem: violet),
-              mix: [(.pane, 3), (.diamond, 1)]),
+              mix: [(.satellite, 2), (.star, 2), (.snowflake, 2), (.gyro, 2), (.diamond, 1)]),
         Stage(name: "SAKURA NEBULA",
               palette: Palette(deep: V3(0.75, 0.05, 0.38), ice: V3(1.0, 0.62, 0.82), gem: mint),
               mix: [(.cluster, 2), (.rotor, 2), (.diamond, 1)]),

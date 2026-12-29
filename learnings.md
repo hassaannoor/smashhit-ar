@@ -11,3 +11,4 @@
 - **Mixing for a phone speaker:** it plays almost nothing below about 150 Hz. Check the energy per frequency band, and give kicks, bass and warning sounds enough content above 800 Hz.
 - **Game-over sound:** an impact, power-down and distorted chord was "painful to hear". Use a short, clean, falling jingle: no noise, no distortion, moderate peak level.
 - **`swiftc -typecheck` is not enough:** it misses errors such as overlapping access to an array element. Do a full compile (`-emit-object -wmo`) before pushing.
+- **Obstacle shapes:** plain rectangular panes look bland, especially as the first thing a player sees. Build recognisable silhouettes from convex faceted pieces (`plate`, `starPoint`, `crystal`), and check the total shard count when a shape has many parts.

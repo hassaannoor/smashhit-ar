@@ -51,6 +51,28 @@ struct ConvexMesh {
         return ConvexMesh(faces: faces)
     }
 
+    /// A gem-cut plate: any convex outline (around the origin, in XY) with bevelled front and back.
+    static func plate(_ outline: [SIMD2<Float>], depth: Float, bevel: Float = 0.78) -> ConvexMesh {
+        let rim = outline.map { V3($0.x, $0.y, 0) }
+        let front = outline.map { V3($0.x * bevel, $0.y * bevel, -depth / 2) }
+        let back = outline.map { V3($0.x * bevel, $0.y * bevel, depth / 2) }
+        var faces = [front, Array(back.reversed())]
+        for i in outline.indices {
+            let j = (i + 1) % outline.count
+            faces.append([rim[i], rim[j], front[j], front[i]])
+            faces.append([rim[j], rim[i], back[i], back[j]])
+        }
+        return ConvexMesh(faces: faces)
+    }
+
+    /// One point of a faceted star, from the star's centre to a tip along +Y. `half` is half the
+    /// angle it fills, `inner` the distance to the notches, `depth` the thickness at the centre.
+    static func starPoint(length: Float, inner: Float, half: Float, depth: Float) -> ConvexMesh {
+        let f = V3(0, 0, -depth / 2), b = V3(0, 0, depth / 2), tip = V3(0, length, 0)
+        let l = V3(-sin(half) * inner, cos(half) * inner, 0), r = V3(sin(half) * inner, cos(half) * inner, 0)
+        return ConvexMesh(faces: [[f, l, tip], [f, tip, r], [b, tip, l], [b, r, tip], [f, b, l], [f, r, b]])
+    }
+
     /// A natural-looking crystal: a slightly irregular, tapered prism along +Y with a pointed tip.
     static func crystal(radius r: Float, length l: Float, tip: Float, baseTip: Float = 0, sides: Int = 6) -> ConvexMesh {
         let a0 = Float.random(in: 0..<(2 * .pi))

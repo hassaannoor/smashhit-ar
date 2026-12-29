@@ -840,9 +840,11 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
             let impactLocal = simd_clamp(part.node.simdConvertPosition(impactWorld, from: nil), part.lo, part.hi)
             let dirLocal = part.node.simdConvertVector(dir, from: nil)
             let sizeFactor = simd_clamp(part.mesh.extent / 0.7, 0.4, 1.3)
-            let total = max(3, Int(Float(primary ? 22 : 9) * sizeFactor * budget))
+            // Tiny pieces just snap in two, which keeps many-part obstacles cheap.
+            let tiny = !primary && part.mesh.extent < 0.18
+            let total = tiny ? 2 : max(3, Int(Float(primary ? 22 : 9) * sizeFactor * budget))
             let pieces = part.mesh.fracture(impact: impactLocal, direction: dirLocal,
-                                            radial: primary ? 4 : 2, total: total)
+                                            radial: primary ? 4 : (tiny ? 1 : 2), total: total)
             spawnShards(pieces, from: part.node, material: o.material, edge: o.palette.shardEdge, impactWorld: impactWorld,
                         dir: dir, inherit: o.velocity)
         }
@@ -929,7 +931,7 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
             sound.play("shatter", at: p, volume: 0.9, pitch: 1.05)
         case .diamond, .pendulum:
             sound.play("shatter", at: p, volume: 1, pitch: 0.92)
-        case .cluster, .tunnel, .rotor, .pillars, .orbit:
+        case .cluster, .tunnel, .rotor, .pillars, .orbit, .satellite, .star, .snowflake, .gyro:
             // Big obstacles: two overlapping breaks for a fuller, longer crash.
             sound.play("shatter", at: p, volume: 1, pitch: 0.9)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) {
