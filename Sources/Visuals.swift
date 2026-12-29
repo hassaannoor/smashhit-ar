@@ -48,9 +48,6 @@ enum Visuals {
         return m
     }
 
-    static let glass = makeGlass(deep: V3(0.02, 0.28, 0.85), ice: V3(0.55, 0.97, 1.0), baseAlpha: 0.32, glow: 1.8)
-    static let bonusGlass = makeGlass(deep: V3(0.15, 0.1, 0.9), ice: V3(0.75, 0.6, 1.0), baseAlpha: 0.55, glow: 2.6)
-
     static func neon(_ color: PColor, intensity: CGFloat = 1.6) -> SCNMaterial {
         let m = SCNMaterial()
         m.lightingModel = .constant
@@ -62,13 +59,9 @@ enum Visuals {
         return m
     }
 
-    static let neonEdge = neon(PColor(red: 0.6, green: 0.95, blue: 1.0, alpha: 1))
-    static let bonusEdge = neon(PColor(red: 0.8, green: 0.7, blue: 1.0, alpha: 1), intensity: 2.2)
-    static let shardEdge = neon(PColor(red: 0.55, green: 0.9, blue: 1.0, alpha: 0.7), intensity: 1.2)
-    static let tunnelNeon = neon(PColor(red: 0.85, green: 0.95, blue: 1.0, alpha: 1), intensity: 2.0)
 
     /// Glowing bars along the given edges, merged into a single node.
-    static func edgeBars(_ edges: [(V3, V3)], thickness e: Float, material: SCNMaterial = neonEdge) -> SCNNode {
+    static func edgeBars(_ edges: [(V3, V3)], thickness e: Float, material: SCNMaterial) -> SCNNode {
         let root = SCNNode()
         for (a, b) in edges {
             let len = simd_distance(a, b)
@@ -158,6 +151,7 @@ enum Visuals {
     static var floorSize: Float { Float(floorCells) * gridCell }
 
     /// A neon grid that fades out radially, so it reads as a pool of light on the floor.
+    /// Drawn in white; the stage colour is applied through the material's `multiply`.
     static let floorImage: CGImage = {
         let s = 1152, cell = s / floorCells
         let ctx = makeContext(s, s)
@@ -165,13 +159,13 @@ enum Visuals {
         let space = CGColorSpaceCreateDeviceRGB()
         // Soft glow pool
         let pool = CGGradient(colorsSpace: space, colors: [
-            CGColor(red: 0.2, green: 0.7, blue: 1, alpha: 0.22),
-            CGColor(red: 0.1, green: 0.45, blue: 1, alpha: 0.08),
-            CGColor(red: 0.1, green: 0.4, blue: 1, alpha: 0),
+            CGColor(red: 1, green: 1, blue: 1, alpha: 0.22),
+            CGColor(red: 1, green: 1, blue: 1, alpha: 0.08),
+            CGColor(red: 1, green: 1, blue: 1, alpha: 0),
         ] as CFArray, locations: [0, 0.45, 1])!
         ctx.drawRadialGradient(pool, startCenter: c, startRadius: 0, endCenter: c, endRadius: CGFloat(s / 2), options: [])
         // Grid lines
-        ctx.setStrokeColor(CGColor(red: 0.4, green: 0.92, blue: 1, alpha: 0.85))
+        ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.85))
         ctx.setLineWidth(2)
         for i in 0...floorCells {
             let p = CGFloat(i * cell)
@@ -179,7 +173,7 @@ enum Visuals {
             ctx.move(to: CGPoint(x: 0, y: p)); ctx.addLine(to: CGPoint(x: CGFloat(s), y: p))
         }
         ctx.strokePath()
-        ctx.setFillColor(CGColor(red: 0.85, green: 1, blue: 1, alpha: 1))
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
         for i in 0...floorCells { for j in 0...floorCells {
             ctx.fillEllipse(in: CGRect(x: i * cell - 3, y: j * cell - 3, width: 6, height: 6))
         } }
@@ -188,7 +182,8 @@ enum Visuals {
         let fade = CGGradient(colorsSpace: space, colors: [
             CGColor(gray: 1, alpha: 1), CGColor(gray: 1, alpha: 0.6), CGColor(gray: 1, alpha: 0),
         ] as CFArray, locations: [0, 0.4, 1])!
-        ctx.drawRadialGradient(fade, startCenter: c, startRadius: 0, endCenter: c, endRadius: CGFloat(s / 2), options: [])
+        ctx.drawRadialGradient(fade, startCenter: c, startRadius: 0, endCenter: c, endRadius: CGFloat(s / 2),
+                               options: [.drawsAfterEndLocation])   // clears the corners too
         return ctx.makeImage()!
     }()
 
@@ -299,13 +294,14 @@ enum Visuals {
     }
 
     /// A brief camera-facing burst of light at the impact point.
-    static func impactFlash(size: Float) -> SCNNode {
+    static func impactFlash(size: Float, color: PColor) -> SCNNode {
         let plane = SCNPlane(width: CGFloat(size), height: CGFloat(size))
         let m = SCNMaterial()
         m.lightingModel = .constant
         m.diffuse.contents = sparkImage
         m.emission.contents = sparkImage
         m.emission.intensity = 2.5
+        m.multiply.contents = color
         m.blendMode = .add
         m.writesToDepthBuffer = false
         plane.materials = [m]

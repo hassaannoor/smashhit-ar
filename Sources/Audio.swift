@@ -3,6 +3,7 @@
 // Sounds are the WAVs bundled from Sounds/ — files named "<group>_<n>.wav" form random-variant groups.
 
 import AVFoundation
+import QuartzCore
 import simd
 
 final class SoundEngine {
@@ -13,6 +14,13 @@ final class SoundEngine {
     private var busyUntil: [CFTimeInterval] = []
     private var lastVariant: [String: Int] = [:]
     private var started = false
+
+    /// Music layers: identical-length loops started on the same sample, mixed by fading volumes.
+    enum Layer: String, CaseIterable { case pad, koto_a, koto_b, drive, danger }
+    private let musicMixer = AVAudioMixerNode()
+    private var layers: [Layer: (player: AVAudioPlayerNode, buffer: AVAudioPCMBuffer)] = [:]
+    private var levels: [Layer: Float] = [:]
+    private var targets: [Layer: Float] = [:]
 
     init() {
         let session = AVAudioSession.sharedInstance()
@@ -42,7 +50,11 @@ final class SoundEngine {
             voices.append(p)
             busyUntil.append(0)
         }
+        engine.attach(musicMixer)
+        engine.connect(musicMixer, to: engine.mainMixerNode, format: nil)
+        musicMixer.outputVolume = 0.55
         start()
+        loadMusic()
 
         NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine,
                                                queue: .main) { [weak self] _ in self?.restart() }
@@ -75,6 +87,58 @@ final class SoundEngine {
         try? AVAudioSession.sharedInstance().setActive(true)
         if !engine.isRunning { start() }
         voices.forEach { $0.play() }
+        startMusic()
+    }
+
+    // MARK: Music
+
+    private func loadMusic() {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var loaded: [Layer: AVAudioPCMBuffer] = [:]
+            for layer in Layer.allCases {
+                guard let url = Bundle.main.url(forResource: "music_\(layer.rawValue)", withExtension: "flac"),
+                      let file = try? AVAudioFile(forReading: url),
+                      let buf = AVAudioPCMBuffer(pcmFormat: file.processingFormat,
+                                                 frameCapacity: AVAudioFrameCount(file.length)),
+                      (try? file.read(into: buf)) != nil else { continue }
+                loaded[layer] = buf
+            }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                for (layer, buf) in loaded {
+                    let p = AVAudioPlayerNode()
+                    self.engine.attach(p)
+                    self.engine.connect(p, to: self.musicMixer, format: buf.format)
+                    p.volume = self.levels[layer] ?? 0
+                    self.layers[layer] = (p, buf)
+                }
+                self.startMusic()
+            }
+        }
+    }
+
+    private func startMusic() {
+        guard started, engine.isRunning, !layers.isEmpty else { return }
+        let when = AVAudioTime(hostTime: mach_absolute_time() + AVAudioTime.hostTime(forSeconds: 0.2))
+        for (player, buffer) in layers.values {
+            player.stop()
+            player.scheduleBuffer(buffer, at: nil, options: .loops)
+            player.play(at: when)
+        }
+    }
+
+    /// Sets the mix the music should drift towards. Layers left out fade to silence.
+    func setMusic(_ mix: [Layer: Float]) { targets = mix }
+
+    /// Call every frame: eases layer volumes towards the current mix.
+    func updateMusic(_ dt: Float) {
+        for layer in Layer.allCases {
+            let level = levels[layer] ?? 0, target = targets[layer] ?? 0
+            guard abs(level - target) > 0.0005 else { continue }
+            let next = level + (target - level) * min(1, dt * 2.2)
+            levels[layer] = next
+            layers[layer]?.player.volume = next
+        }
     }
 
     /// Keep the listener's ears on the phone.

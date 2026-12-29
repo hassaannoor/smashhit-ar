@@ -1,4 +1,5 @@
-// Obstacle types: glass panes, spinning diamonds, crystal clusters, neon tunnel frames and bonus gems.
+// Obstacle types: panes, diamonds, crystal clusters, tunnel frames, rotors, pillars, pendulums,
+// orbits, lattices and bonus gems. Which ones appear depends on the stage (see Stages.swift).
 // Every breakable piece is a GlassPart backed by a ConvexMesh so it can be fractured on impact.
 
 import SceneKit
@@ -21,7 +22,7 @@ final class GlassPart {
 }
 
 final class Obstacle {
-    enum Kind { case pane, diamond, cluster, tunnel, bonus }
+    enum Kind { case pane, diamond, cluster, tunnel, rotor, pillars, pendulum, orbit, lattice, bonus }
 
     let kind: Kind
     let root = SCNNode()
@@ -33,19 +34,44 @@ final class Obstacle {
     var broken = false
     /// Rough radius, used to keep obstacles above the floor.
     var radius: Float = 0.3
+    let palette: Palette
 
-    init(kind: Kind) { self.kind = kind }
+    /// Stands on the floor and slides along it instead of floating.
+    var standsOnFloor = false
+    /// Pendulums: the root is a pivot this far above the obstacle's centre, and swings.
+    var pivotHeight: Float = 0
+    var swingAmplitude: Float = 0
+    var swingRate: Float = 0
+    var swingPhase: Float = 0
+    /// Only the part that was hit breaks; the rest keeps coming.
+    var breaksPiecewise = false
+
+    init(kind: Kind, palette: Palette) { self.kind = kind; self.palette = palette }
+
+    /// Moves, spins and swings the obstacle by one time step.
+    func advance(_ dt: Float) {
+        root.simdWorldPosition += velocity * dt
+        traveled += simd_length(velocity) * dt
+        if spinRate != 0 { root.simdLocalRotate(by: simd_quatf(angle: spinRate * dt, axis: spinAxis)) }
+        if swingAmplitude != 0 {
+            let before = swingAmplitude * sin(swingPhase)
+            swingPhase += swingRate * dt
+            let after = swingAmplitude * sin(swingPhase)
+            root.simdLocalRotate(by: simd_quatf(angle: after - before, axis: V3(0, 0, 1)))
+        }
+    }
 
     var points: Int {
         switch kind {
-        case .pane: return 1
-        case .diamond: return 2
-        case .cluster, .tunnel: return 3
+        case .pane, .lattice: return 1       // lattice: per pane broken
+        case .diamond, .pillars: return 2
+        case .cluster, .tunnel, .rotor, .pendulum, .orbit: return 3
         case .bonus: return 0
         }
     }
 
-    var material: SCNMaterial { kind == .bonus ? Visuals.bonusGlass : Visuals.glass }
+    var material: SCNMaterial { kind == .bonus ? palette.gemGlass : palette.glass }
+    var edgeMaterial: SCNMaterial { kind == .bonus ? palette.gemEdge : palette.edge }
 
     @discardableResult
     func addPart(_ mesh: ConvexMesh, transform: simd_float4x4 = matrix_identity_float4x4,
@@ -54,7 +80,7 @@ final class Obstacle {
         node.simdTransform = transform
         node.castsShadow = false
         node.addChildNode(Visuals.edgeBars(mesh.edges, thickness: edge,
-                                           material: kind == .bonus ? Visuals.bonusEdge : Visuals.neonEdge))
+                                           material: edgeMaterial))
         root.addChildNode(node)
         let part = GlassPart(node: node, mesh: mesh, hitShrink: hitShrink)
         parts.append(part)
@@ -63,39 +89,45 @@ final class Obstacle {
 
     // MARK: Factory
 
-    static func random(score: Int) -> Obstacle {
-        let r = Float.random(in: 0...1)
-        if score < 3 { return r < 0.8 ? pane() : bonus() }
-        switch r {
-        case ..<0.30: return pane()
-        case ..<0.46: return diamond()
-        case ..<0.64: return cluster()
-        case ..<0.82: return tunnel()
-        default: return bonus()
+    static func make(_ kind: Kind, _ palette: Palette) -> Obstacle {
+        let o = Obstacle(kind: kind, palette: palette)
+        switch kind {
+        case .pane: o.buildPane()
+        case .diamond: o.buildDiamond()
+        case .cluster: o.buildCluster()
+        case .tunnel: o.buildTunnel()
+        case .rotor: o.buildRotor()
+        case .pillars: o.buildPillars()
+        case .pendulum: o.buildPendulum()
+        case .orbit: o.buildOrbit()
+        case .lattice: o.buildLattice()
+        case .bonus: o.buildBonus()
         }
+        return o
     }
 
-    static func pane() -> Obstacle {
-        let o = Obstacle(kind: .pane)
+    private static func at(_ p: V3, _ q: simd_quatf = simd_quatf(angle: 0, axis: V3(0, 0, 1))) -> simd_float4x4 {
+        var t = simd_float4x4(q)
+        t.columns.3 = SIMD4(p, 1)
+        return t
+    }
+
+    private func buildPane() {
         let w = Float.random(in: 0.35...0.8), h = Float.random(in: 0.3...0.7), d = Float.random(in: 0.05...0.14)
         let roll = simd_quatf(angle: .random(in: -0.35...0.35), axis: V3(0, 0, 1))
-        o.addPart(.box(V3(w, h, d)), transform: simd_float4x4(roll))
-        o.radius = max(w, h) / 2
-        return o
+        addPart(.box(V3(w, h, d)), transform: simd_float4x4(roll))
+        radius = max(w, h) / 2
     }
 
-    static func diamond() -> Obstacle {
-        let o = Obstacle(kind: .diamond)
+    private func buildDiamond() {
         let s = Float.random(in: 0.8...1.15)
-        o.addPart(.octahedron(V3(0.22, 0.32, 0.22) * s), edge: 0.008, hitShrink: 0.7)
-        o.spinAxis = V3(0, 1, 0)
-        o.spinRate = .random(in: 0.6...1.2) * (Bool.random() ? 1 : -1)
-        o.radius = 0.32 * s
-        return o
+        addPart(.octahedron(V3(0.22, 0.32, 0.22) * s), edge: 0.008, hitShrink: 0.7)
+        spinAxis = V3(0, 1, 0)
+        spinRate = .random(in: 0.6...1.2) * (Bool.random() ? 1 : -1)
+        radius = 0.32 * s
     }
 
-    static func cluster() -> Obstacle {
-        let o = Obstacle(kind: .cluster)
+    private func buildCluster() {
         let n = Int.random(in: 4...6)
         let a0 = Float.random(in: 0..<(2 * .pi))
         for i in 0..<n {
@@ -105,27 +137,22 @@ final class Obstacle {
             let mesh = ConvexMesh.crystal(radius: r, length: l, tip: r * .random(in: 1.4...2.2))
             var t = simd_float4x4(simd_quatf(from: V3(0, 1, 0), to: dir))
             t.columns.3 = SIMD4(dir * (l / 2 + 0.02), 1)
-            o.addPart(mesh, transform: t, hitShrink: 0.85)
+            addPart(mesh, transform: t, hitShrink: 0.85)
         }
-        o.addPart(.octahedron(V3(0.08, 0.1, 0.08)), hitShrink: 0.8)
-        o.spinAxis = V3(0, 0, 1)
-        o.spinRate = .random(in: 0.3...0.7) * (Bool.random() ? 1 : -1)
-        o.radius = 0.55
-        return o
+        addPart(.octahedron(V3(0.08, 0.1, 0.08)), hitShrink: 0.8)
+        spinAxis = V3(0, 0, 1)
+        spinRate = .random(in: 0.3...0.7) * (Bool.random() ? 1 : -1)
+        radius = 0.55
     }
 
     /// A square glass frame with a neon tunnel receding into it, wrapped in a glass diamond.
     /// The hole is real: throw through it and nothing breaks, or walk through it unharmed.
-    static func tunnel() -> Obstacle {
-        let o = Obstacle(kind: .tunnel)
+    private func buildTunnel() {
         let s: Float = 0.62, b: Float = 0.06, d: Float = 0.12
-        func at(_ p: V3, _ q: simd_quatf = simd_quatf(angle: 0, axis: V3(0, 0, 1))) -> simd_float4x4 {
-            var t = simd_float4x4(q); t.columns.3 = SIMD4(p, 1); return t
-        }
-        o.addPart(.box(V3(s, b, d)), transform: at(V3(0, s / 2 - b / 2, 0)))
-        o.addPart(.box(V3(s, b, d)), transform: at(V3(0, -s / 2 + b / 2, 0)))
-        o.addPart(.box(V3(b, s - 2 * b, d)), transform: at(V3(-s / 2 + b / 2, 0, 0)))
-        o.addPart(.box(V3(b, s - 2 * b, d)), transform: at(V3(s / 2 - b / 2, 0, 0)))
+        addPart(.box(V3(s, b, d)), transform: Obstacle.at(V3(0, s / 2 - b / 2, 0)))
+        addPart(.box(V3(s, b, d)), transform: Obstacle.at(V3(0, -s / 2 + b / 2, 0)))
+        addPart(.box(V3(b, s - 2 * b, d)), transform: Obstacle.at(V3(-s / 2 + b / 2, 0, 0)))
+        addPart(.box(V3(b, s - 2 * b, d)), transform: Obstacle.at(V3(s / 2 - b / 2, 0, 0)))
 
         // Outer diamond
         let r: Float = s * 0.78, len = r * sqrt(2), db: Float = 0.045
@@ -133,7 +160,7 @@ final class Obstacle {
             let ang = Float(k) * .pi / 2 + .pi / 4
             let mid = V3(cos(ang), sin(ang), 0) * (r / 2 * sqrt(2))
             let q = simd_quatf(angle: ang + .pi / 2, axis: V3(0, 0, 1))
-            o.addPart(.box(V3(len + db, db, 0.07)), transform: at(mid + V3(0, 0, 0.05), q), hitShrink: 0.9)
+            addPart(.box(V3(len + db, db, 0.07)), transform: Obstacle.at(mid + V3(0, 0, 0.05), q), hitShrink: 0.9)
         }
 
         // Decorative neon tunnel receding away from the player (+Z faces away).
@@ -141,23 +168,95 @@ final class Obstacle {
             let sz = (s - b) * pow(0.8, Float(i)), h = sz / 2, z = 0.07 * Float(i)
             let corners = [V3(-h, -h, z), V3(h, -h, z), V3(h, h, z), V3(-h, h, z)]
             let ring = Visuals.edgeBars((0..<4).map { (corners[$0], corners[($0 + 1) % 4]) },
-                                        thickness: 0.006, material: Visuals.tunnelNeon)
+                                        thickness: 0.006, material: palette.edge)
             ring.opacity = CGFloat(1 - Float(i) * 0.1)
-            o.root.addChildNode(ring)
+            root.addChildNode(ring)
         }
-        o.spinAxis = V3(0, 0, 1)
-        o.spinRate = .random(in: 0.15...0.35) * (Bool.random() ? 1 : -1)
-        o.radius = r
-        return o
+        spinAxis = V3(0, 0, 1)
+        spinRate = .random(in: 0.15...0.35) * (Bool.random() ? 1 : -1)
+        radius = r
+    }
+
+    /// A slow propeller: long crystal blades sweeping round a core. Throw between the blades to miss.
+    private func buildRotor() {
+        let blades = Int.random(in: 3...4), l: Float = 0.42
+        for k in 0..<blades {
+            let a = Float(k) / Float(blades) * 2 * .pi
+            let dir = V3(cos(a), sin(a), 0)
+            let q = simd_quatf(angle: a, axis: V3(0, 0, 1)) * simd_quatf(angle: 0.5, axis: V3(1, 0, 0))
+            addPart(.box(V3(l, 0.11, 0.035)), transform: Obstacle.at(dir * (l / 2 + 0.07), q))
+        }
+        addPart(.octahedron(V3(0.09, 0.09, 0.12)), hitShrink: 0.8)
+        spinAxis = V3(0, 0, 1)
+        spinRate = .random(in: 1.0...1.7) * (Bool.random() ? 1 : -1)
+        radius = l + 0.08
+    }
+
+    /// Crystals growing out of your floor, tall enough to meet you, with gaps to slip through.
+    private func buildPillars() {
+        let n = Int.random(in: 2...3), gap: Float = 0.5
+        for k in 0..<n {
+            let h = Float.random(in: 0.9...1.6), r = Float.random(in: 0.07...0.1), tip = r * 2
+            let x = (Float(k) - Float(n - 1) / 2) * gap
+            // Local y = 0 is the floor.
+            addPart(.crystal(radius: r, length: h, tip: tip),
+                    transform: Obstacle.at(V3(x, h / 2, .random(in: -0.15...0.15))), hitShrink: 0.95)
+        }
+        standsOnFloor = true
+        radius = 0
+    }
+
+    /// A heavy glass blade swinging from a pivot above.
+    private func buildPendulum() {
+        pivotHeight = 1.1
+        let w: Float = 0.5, h: Float = 0.34
+        addPart(.box(V3(w, h, 0.08)), transform: Obstacle.at(V3(0, -pivotHeight, 0)), edge: 0.008)
+        addPart(.octahedron(V3(0.1, 0.12, 0.1)), transform: Obstacle.at(V3(0, -pivotHeight - h / 2 - 0.1, 0)), hitShrink: 0.8)
+        // The cable is only light; it does not collide.
+        root.addChildNode(Visuals.edgeBars([(V3(0, 0, 0), V3(0, -pivotHeight + h / 2, 0))],
+                                           thickness: 0.006, material: palette.edge))
+        swingAmplitude = 0.6
+        swingRate = .random(in: 1.6...2.2)
+        radius = h / 2 + 0.22
+    }
+
+    /// A planet with crystal moons circling it on a tilted ring.
+    private func buildOrbit() {
+        addPart(.octahedron(V3(0.13, 0.16, 0.13)), edge: 0.007, hitShrink: 0.75)
+        let moons = Int.random(in: 4...6), r: Float = 0.36
+        var ring: [V3] = []
+        for k in 0..<48 {
+            let a = Float(k) / 48 * 2 * .pi
+            ring.append(V3(cos(a) * r, sin(a) * 0.12, sin(a) * r))
+        }
+        root.addChildNode(Visuals.edgeBars((0..<48).map { (ring[$0], ring[($0 + 1) % 48]) },
+                                           thickness: 0.003, material: palette.edge))
+        for k in 0..<moons {
+            let p = ring[k * 48 / moons]
+            let s = Float.random(in: 0.045...0.075)
+            addPart(.octahedron(V3(s, s * 1.4, s)), transform: Obstacle.at(p), edge: 0.004)
+        }
+        spinAxis = simd_normalize(V3(0, r, -0.12))   // the ring's own normal, so it turns in place
+        spinRate = .random(in: 1.0...1.6) * (Bool.random() ? 1 : -1)
+        radius = 0.42
+    }
+
+    /// A wall of small panes. Each one breaks on its own, so you punch your own hole through it.
+    private func buildLattice() {
+        let cols = 4, rows = 3, cell: Float = 0.24, size: Float = 0.21
+        for i in 0..<cols { for j in 0..<rows {
+            let x = (Float(i) - Float(cols - 1) / 2) * cell, y = (Float(j) - Float(rows - 1) / 2) * cell
+            addPart(.box(V3(size, size, 0.05)), transform: Obstacle.at(V3(x, y, 0)), edge: 0.004)
+        } }
+        breaksPiecewise = true
+        radius = cell * Float(rows) / 2
     }
 
     /// Bonus gem: worth +3 balls.
-    static func bonus() -> Obstacle {
-        let o = Obstacle(kind: .bonus)
-        o.addPart(.octahedron(V3(0.07, 0.11, 0.07)), edge: 0.005, hitShrink: 1.3)
-        o.spinAxis = V3(0, 1, 0)
-        o.spinRate = 3
-        o.radius = 0.11
-        return o
+    private func buildBonus() {
+                addPart(.octahedron(V3(0.07, 0.11, 0.07)), edge: 0.005, hitShrink: 1.3)
+        spinAxis = V3(0, 1, 0)
+        spinRate = 3
+        radius = 0.11
     }
 }

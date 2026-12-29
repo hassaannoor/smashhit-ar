@@ -233,6 +233,41 @@ def multiplier():
     return finish(out, peak=0.75)
 
 
+def alarm():
+    """Low-ball warning: two clipped, clashing electronic tones."""
+    t = tvec(0.42)
+    x = np.zeros_like(t)
+    for at, f in ((0.0, 740.0), (0.15, 698.5)):
+        u = t - at
+        on = (u >= 0) & (u < 0.12)
+        tone = sum(np.sin(2 * math.pi * f * h * u) / h for h in (1, 3, 5, 7))
+        x += on * tone * np.minimum(1, np.clip(u, 0, None) / 0.003) * np.minimum(1, np.clip(0.12 - u, 0, None) / 0.02)
+    return finish(x, peak=0.7)
+
+
+def stage():
+    """New stage: a rising sweep opening into a wide bell chord."""
+    rng = np.random.default_rng(41)
+    out = np.zeros(int(2.6 * SR))
+    t = tvec(0.6)
+    sweep = np.sin(2 * math.pi * (180 * t + 700 * t ** 2)) * (t / 0.6) ** 2 * np.minimum(1, (0.6 - t) / 0.03)
+    place(out, 0.7 * sweep, 0)
+    for i, f in enumerate((587.3, 880.0, 1174.7, 1396.9, 1760.0)):
+        place(out, bell(rng, f, 1.9, 0.8), 0.58 + i * 0.03)
+    return finish(out, peak=0.8)
+
+
+def game_over():
+    """Three falling bells over a dying low note."""
+    rng = np.random.default_rng(43)
+    out = np.zeros(int(2.8 * SR))
+    for i, f in enumerate((698.5, 466.2, 293.7)):
+        place(out, bell(rng, f, 1.8, 0.9), i * 0.28)
+    t = tvec(2.0)
+    place(out, 1.2 * np.sin(2 * math.pi * (73.4 * t - 6 * t ** 2)) * np.exp(-t / 0.6), 0.56)
+    return finish(out, peak=0.8)
+
+
 if __name__ == "__main__":
     print("Rendering sounds into", os.path.normpath(OUT))
     for i in range(4):
@@ -247,3 +282,6 @@ if __name__ == "__main__":
         write(f"throw_{i + 1}", whoosh(500 + i))
     write("bonus_1", bonus())
     write("multiplier_1", multiplier())
+    write("alarm_1", alarm())
+    write("stage_1", stage())
+    write("gameover_1", game_over())

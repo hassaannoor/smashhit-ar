@@ -1,20 +1,38 @@
-// Glassy neon score panel at the bottom of the screen: "25  x1".
+// Heads-up display, at the top of the screen in the player's line of sight:
+// a glassy neon panel ("STAGE 2 | 25 x1 | 120 SCORE") with a stage progress bar, a glow round
+// the screen edges, and a big ghosted ball count that appears near the aim point when running low.
 
 import UIKit
+
+enum BallAlert: Int {
+    case none, low, critical
+    init(balls: Int) { self = balls <= 3 ? .critical : (balls <= 8 ? .low : .none) }
+    /// Pulses per second. Kept under 3 Hz so the flashing is safe for photosensitive players.
+    var rate: Float { self == .critical ? 2.0 : 1.1 }
+}
 
 final class ScorePanel: UIView {
     private let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterialDark))
     private let blurMask = CAShapeLayer()
     private let tint = CAShapeLayer()
     private let outline = CAShapeLayer()
-    private let underline = CAShapeLayer()
+    private let track = CAShapeLayer()
+    private let progressLine = CAShapeLayer()
     private let leftWing = CAGradientLayer()
     private let rightWing = CAGradientLayer()
     private let countLabel = UILabel()
     private let multLabel = UILabel()
-    private let scoreLabel = UILabel()
+    private let warnLabel = UILabel()
+    private let stageCaption = UILabel(), stageLabel = UILabel()
+    private let scoreCaption = UILabel(), scoreLabel = UILabel()
 
     static let cyan = UIColor(red: 0.4, green: 0.92, blue: 1, alpha: 1)
+    static let danger = UIColor(red: 1, green: 0.16, blue: 0.2, alpha: 1)
+
+    private var accent = ScorePanel.cyan
+    private var alert = BallAlert.none
+    private var damaged = false
+    private var balls = 0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -23,118 +41,215 @@ final class ScorePanel: UIView {
 
         blur.layer.mask = blurMask
         addSubview(blur)
-
-        tint.fillColor = UIColor(red: 0.02, green: 0.08, blue: 0.14, alpha: 0.45).cgColor
         layer.addSublayer(tint)
 
-        for l in [outline, underline] {
+        for l in [outline, track, progressLine] {
             l.fillColor = nil
-            l.strokeColor = Self.cyan.cgColor
-            l.shadowColor = Self.cyan.cgColor
-            l.shadowOffset = .zero
-            l.shadowOpacity = 1
             l.lineJoin = .round
             l.lineCap = .round
             layer.addSublayer(l)
         }
+        for l in [outline, progressLine] { l.shadowOffset = .zero; l.shadowOpacity = 1 }
         outline.lineWidth = 1.5
         outline.shadowRadius = 5
-        underline.lineWidth = 3
-        underline.shadowRadius = 8
+        track.lineWidth = 3
+        track.strokeColor = UIColor(white: 1, alpha: 0.18).cgColor
+        progressLine.lineWidth = 3
+        progressLine.shadowRadius = 8
+        progressLine.strokeEnd = 0
 
-        for (wing, flip) in [(leftWing, false), (rightWing, true)] {
-            let c = Self.cyan
-            wing.colors = flip ? [c.cgColor, c.withAlphaComponent(0).cgColor] : [c.withAlphaComponent(0).cgColor, c.cgColor]
+        for wing in [leftWing, rightWing] {
             wing.startPoint = CGPoint(x: 0, y: 0.5)
             wing.endPoint = CGPoint(x: 1, y: 0.5)
             layer.addSublayer(wing)
         }
 
-        countLabel.font = .monospacedDigitSystemFont(ofSize: 38, weight: .semibold)
-        multLabel.font = .systemFont(ofSize: 19, weight: .medium)
-        scoreLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
-        scoreLabel.textColor = Self.cyan.withAlphaComponent(0.85)
-        for l in [countLabel, multLabel] {
+        countLabel.font = .monospacedDigitSystemFont(ofSize: 42, weight: .semibold)
+        multLabel.font = .systemFont(ofSize: 20, weight: .medium)
+        stageCaption.text = "STAGE"
+        scoreCaption.text = "SCORE"
+        warnLabel.font = .systemFont(ofSize: 14, weight: .heavy)
+        warnLabel.textAlignment = .center
+        for l in [stageCaption, scoreCaption] { l.font = .systemFont(ofSize: 11, weight: .semibold) }
+        for l in [stageLabel, scoreLabel] { l.font = .monospacedDigitSystemFont(ofSize: 22, weight: .semibold) }
+        for l in [countLabel, multLabel, stageLabel, scoreLabel, stageCaption, scoreCaption, warnLabel] {
             l.textColor = .white
-            l.layer.shadowColor = Self.cyan.cgColor
-            l.layer.shadowRadius = 8
+            l.layer.shadowRadius = 6
             l.layer.shadowOpacity = 0.9
             l.layer.shadowOffset = .zero
+            addSubview(l)
         }
-        [countLabel, multLabel, scoreLabel].forEach(addSubview)
+        applyColors(pulse: 0)
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    override var intrinsicContentSize: CGSize { CGSize(width: 340, height: 84) }
-
     override func layoutSubviews() {
         super.layoutSubviews()
-        let w = bounds.width, h = bounds.height
-        let top: CGFloat = 8, mid = h - 26, bottom = h - 6
+        let w = bounds.width, h: CGFloat = 84
+        let top: CGFloat = 4, mid = h - 28, bottom = h - 6
         let tab = UIBezierPath()
-        tab.move(to: CGPoint(x: w * 0.2, y: mid))
+        tab.move(to: CGPoint(x: w * 0.23, y: mid))
         tab.addLine(to: CGPoint(x: w * 0.31, y: top))
         tab.addLine(to: CGPoint(x: w * 0.69, y: top))
-        tab.addLine(to: CGPoint(x: w * 0.8, y: mid))
-        tab.addLine(to: CGPoint(x: w * 0.71, y: bottom))
-        tab.addLine(to: CGPoint(x: w * 0.29, y: bottom))
+        tab.addLine(to: CGPoint(x: w * 0.77, y: mid))
+        tab.addLine(to: CGPoint(x: w * 0.70, y: bottom))
+        tab.addLine(to: CGPoint(x: w * 0.30, y: bottom))
         tab.close()
 
-        blur.frame = bounds
+        blur.frame = CGRect(x: 0, y: 0, width: w, height: h)
         blurMask.path = tab.cgPath
         tint.path = tab.cgPath
         outline.path = tab.cgPath
 
         let line = UIBezierPath()
-        line.move(to: CGPoint(x: w * 0.4, y: bottom - 7))
-        line.addLine(to: CGPoint(x: w * 0.6, y: bottom - 7))
-        underline.path = line.cgPath
+        line.move(to: CGPoint(x: w * 0.35, y: bottom - 8))
+        line.addLine(to: CGPoint(x: w * 0.65, y: bottom - 8))
+        track.path = line.cgPath
+        progressLine.path = line.cgPath
 
-        leftWing.frame = CGRect(x: 0, y: mid - 0.75, width: w * 0.2, height: 1.5)
-        rightWing.frame = CGRect(x: w * 0.8, y: mid - 0.75, width: w * 0.2, height: 1.5)
+        leftWing.frame = CGRect(x: 0, y: mid - 0.75, width: w * 0.23, height: 1.5)
+        rightWing.frame = CGRect(x: w * 0.77, y: mid - 0.75, width: w * 0.23, height: 1.5)
 
-        countLabel.sizeToFit()
-        multLabel.sizeToFit()
         let gap: CGFloat = 8
-        let total = countLabel.bounds.width + gap + multLabel.bounds.width
-        let cy = (top + bottom - 10) / 2
-        countLabel.center = CGPoint(x: w / 2 - total / 2 + countLabel.bounds.width / 2, y: cy)
-        multLabel.center = CGPoint(x: countLabel.center.x + countLabel.bounds.width / 2 + gap + multLabel.bounds.width / 2,
-                                   y: cy + 6)
-        scoreLabel.sizeToFit()
-        scoreLabel.frame.origin = CGPoint(x: w * 0.8 - scoreLabel.bounds.width / 2 + 10, y: mid + 4)
+        let cs = countLabel.intrinsicContentSize, ms = multLabel.intrinsicContentSize
+        countLabel.bounds.size = cs
+        multLabel.bounds.size = ms
+        let left = w / 2 - (cs.width + gap + ms.width) / 2, cy = (top + bottom - 10) / 2
+        countLabel.center = CGPoint(x: left + cs.width / 2, y: cy)
+        multLabel.center = CGPoint(x: left + cs.width + gap + ms.width / 2, y: cy + 7)
+
+        for (caption, value, x) in [(stageCaption, stageLabel, w * 0.115), (scoreCaption, scoreLabel, w * 0.885)] {
+            caption.bounds.size = caption.intrinsicContentSize
+            value.bounds.size = value.intrinsicContentSize
+            value.center = CGPoint(x: x, y: mid - 16)
+            caption.center = CGPoint(x: x, y: mid - 36)
+        }
+        warnLabel.frame = CGRect(x: 0, y: h + 2, width: w, height: 20)
     }
 
-    func update(balls: Int, multiplier: Int, score: Int) {
-        let old = Int(countLabel.text ?? "") ?? balls
+    func update(balls: Int, multiplier: Int, score: Int, stage: Int) {
+        let gained = balls > self.balls
+        self.balls = balls
         countLabel.text = "\(balls)"
         multLabel.text = "x\(multiplier)"
-        scoreLabel.text = "SCORE \(score)"
+        scoreLabel.text = "\(score)"
+        stageLabel.text = "\(stage)"
         setNeedsLayout()
-        if balls > old { pulse(countLabel, color: Self.cyan) }
+        if gained { bump(countLabel) }
     }
 
-    func pulseMultiplier() { pulse(multLabel, color: Self.cyan, scale: 1.6) }
+    func setProgress(_ p: Float) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        progressLine.strokeEnd = CGFloat(p)
+        CATransaction.commit()
+    }
+
+    func setAccent(_ color: UIColor) {
+        accent = color
+        applyColors(pulse: 0)
+    }
+
+    /// `pulse` runs 0…1…0; called every frame while the alert is active.
+    func setAlert(_ alert: BallAlert, pulse: Float) {
+        if alert == .none && self.alert == .none { return }
+        self.alert = alert
+        applyColors(pulse: CGFloat(pulse))
+    }
+
+    private func applyColors(pulse: CGFloat) {
+        let red = alert != .none || damaged
+        let c = red ? Self.danger : accent
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        tint.fillColor = red
+            ? UIColor(red: 0.75, green: 0, blue: 0.05, alpha: 0.35 + 0.5 * pulse).cgColor
+            : UIColor(red: 0.02, green: 0.06, blue: 0.12, alpha: 0.5).cgColor
+        for l in [outline, progressLine] {
+            l.strokeColor = c.cgColor
+            l.shadowColor = c.cgColor
+        }
+        outline.lineWidth = red ? 2 + 2 * pulse : 1.5
+        outline.shadowRadius = 5 + 10 * pulse
+        leftWing.colors = [c.withAlphaComponent(0).cgColor, c.cgColor]
+        rightWing.colors = [c.cgColor, c.withAlphaComponent(0).cgColor]
+        for l in [countLabel, multLabel, stageLabel, scoreLabel, stageCaption, scoreCaption, warnLabel] {
+            l.layer.shadowColor = c.cgColor
+        }
+        stageCaption.textColor = red ? .white : accent
+        scoreCaption.textColor = red ? .white : accent
+        warnLabel.text = alert == .critical ? "ALMOST OUT OF BALLS" : (alert == .low ? "LOW ON BALLS" : nil)
+        warnLabel.alpha = 0.55 + 0.45 * pulse
+        CATransaction.commit()
+    }
+
+    func pulseMultiplier() { bump(multLabel, scale: 1.6) }
 
     func damage() {
-        pulse(countLabel, color: .systemRed, scale: 1.3)
-        let red = UIColor.systemRed.cgColor
-        outline.strokeColor = red
-        outline.shadowColor = red
+        damaged = true
+        applyColors(pulse: 1)
+        bump(countLabel, scale: 1.4)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-            self.outline.strokeColor = Self.cyan.cgColor
-            self.outline.shadowColor = Self.cyan.cgColor
+            self.damaged = false
+            self.applyColors(pulse: 0)
         }
     }
 
-    private func pulse(_ label: UILabel, color: UIColor, scale: CGFloat = 1.25) {
-        label.layer.shadowColor = color.cgColor
+    private func bump(_ label: UILabel, scale: CGFloat = 1.25) {
         UIView.animate(withDuration: 0.08, animations: {
             label.transform = CGAffineTransform(scaleX: scale, y: scale)
         }, completion: { _ in
             UIView.animate(withDuration: 0.25) { label.transform = .identity }
-            label.layer.shadowColor = Self.cyan.cgColor
         })
+    }
+}
+
+/// Coloured glow creeping in from all four screen edges, with an optional solid border.
+final class EdgeGlow: UIView {
+    private let sides = (0..<4).map { _ in CAGradientLayer() }
+    private let border = CAShapeLayer()
+    var depth: CGFloat = 120 { didSet { setNeedsLayout() } }
+
+    init(borderWidth: CGFloat) {
+        super.init(frame: .zero)
+        isUserInteractionEnabled = false
+        backgroundColor = .clear
+        let points: [(CGPoint, CGPoint)] = [
+            (CGPoint(x: 0.5, y: 0), CGPoint(x: 0.5, y: 1)), (CGPoint(x: 0.5, y: 1), CGPoint(x: 0.5, y: 0)),
+            (CGPoint(x: 0, y: 0.5), CGPoint(x: 1, y: 0.5)), (CGPoint(x: 1, y: 0.5), CGPoint(x: 0, y: 0.5)),
+        ]
+        for (l, p) in zip(sides, points) {
+            l.startPoint = p.0
+            l.endPoint = p.1
+            layer.addSublayer(l)
+        }
+        border.fillColor = nil
+        border.lineWidth = borderWidth
+        border.isHidden = borderWidth == 0
+        layer.addSublayer(border)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func setColor(_ c: UIColor, strength: CGFloat, duration: CFTimeInterval = 0) {
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(duration)
+        if duration == 0 { CATransaction.setDisableActions(true) }
+        for l in sides { l.colors = [c.withAlphaComponent(strength).cgColor, c.withAlphaComponent(0).cgColor] }
+        border.strokeColor = c.cgColor
+        CATransaction.commit()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let w = bounds.width, h = bounds.height
+        sides[0].frame = CGRect(x: 0, y: 0, width: w, height: depth)
+        sides[1].frame = CGRect(x: 0, y: h - depth, width: w, height: depth)
+        sides[2].frame = CGRect(x: 0, y: 0, width: depth, height: h)
+        sides[3].frame = CGRect(x: w - depth, y: 0, width: depth, height: h)
+        // Rounded to sit inside the iPhone's own screen corners.
+        border.path = UIBezierPath(roundedRect: bounds.insetBy(dx: border.lineWidth / 2, dy: border.lineWidth / 2),
+                                   cornerRadius: 46).cgPath
     }
 }

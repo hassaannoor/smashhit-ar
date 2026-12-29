@@ -1,7 +1,8 @@
-// SmashAR — a Smash Hit–style ARKit game.
+// SmashAR — an ARKit glass-smashing game.
 // Crystal obstacles float toward you in your room. Tap to throw metal balls and shatter them.
-// Balls bounce off your real floor. Hit purple gems for +3 balls; every 8 smashes in a row
-// raises the multiplier (more balls per throw). Let glass reach you and you lose 10 balls.
+// Balls bounce off your real floor. Gems give +3 balls; every 8 smashes in a row raises the
+// multiplier (more balls per throw). Let glass reach you and you lose 10 balls. The run moves
+// continuously through stages, each with its own colours and obstacles (see Stages.swift).
 
 import UIKit
 import ARKit
@@ -30,6 +31,18 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
     let panel = ScorePanel()
     let message = UILabel()
     let flash = UIView()
+    let banner = UILabel()
+    let ghostCount = UILabel()
+    let stageGlow = EdgeGlow(borderWidth: 0)
+    let dangerGlow = EdgeGlow(borderWidth: 7)
+
+    var stageIndex = 0
+    var stageTime: Float = 0
+    var stage: Stage { Stage.at(stageIndex) }
+    var alert = BallAlert.none
+    var alertPhase: Float = 0
+    var alertPulses = 0
+    var lastThrow: CFTimeInterval = 0
 
     var obstacles: [Obstacle] = []
     var balls: [Ball] = []
@@ -84,6 +97,16 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         setupLighting()
         setupFloor()
 
+        for glow in [stageGlow, dangerGlow] {
+            glow.frame = view.bounds
+            glow.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            view.addSubview(glow)
+        }
+        stageGlow.depth = 150
+        dangerGlow.depth = 70
+        dangerGlow.setColor(ScorePanel.danger, strength: 0.75)
+        dangerGlow.alpha = 0
+
         flash.frame = view.bounds
         flash.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         flash.backgroundColor = UIColor.red.withAlphaComponent(0.45)
@@ -105,18 +128,47 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         message.layer.shadowOffset = .zero
         view.addSubview(message)
 
+        banner.numberOfLines = 0
+        banner.textAlignment = .center
+        banner.alpha = 0
+        ghostCount.font = .monospacedDigitSystemFont(ofSize: 150, weight: .bold)
+        ghostCount.textColor = ScorePanel.danger
+        ghostCount.textAlignment = .center
+        ghostCount.alpha = 0
+        for l in [banner, ghostCount] {
+            l.translatesAutoresizingMaskIntoConstraints = false
+            l.layer.shadowOffset = .zero
+            l.layer.shadowOpacity = 0.9
+            l.layer.shadowRadius = 14
+            view.addSubview(l)
+        }
+        ghostCount.layer.shadowColor = ScorePanel.danger.cgColor
+
         NSLayoutConstraint.activate([
-            panel.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -8),
+            panel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 4),
             panel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            panel.widthAnchor.constraint(equalTo: view.widthAnchor, multiplier: 0.92),
-            panel.heightAnchor.constraint(equalToConstant: 84),
+            panel.widthAnchor.constraint(equalTo: view.widthAnchor, multiplier: 0.94),
+            panel.heightAnchor.constraint(equalToConstant: 108),
+            banner.topAnchor.constraint(equalTo: panel.bottomAnchor, constant: 36),
+            banner.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            ghostCount.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            ghostCount.centerYAnchor.constraint(equalTo: view.centerYAnchor),
             message.centerYAnchor.constraint(equalTo: view.centerYAnchor, constant: -40),
             message.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
             message.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24),
         ])
 
         view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(handleTap(_:))))
+        applyStageColors(duration: 0)
         updateHUD()
+        updateMusicMix()
+        // Compile every stage's glass shaders now, so changing stage never drops a frame.
+        let warmUp: [SCNNode] = Stage.all.flatMap { $0.palette.materials }.map {
+            let g = SCNBox(width: 0.1, height: 0.1, length: 0.1, chamferRadius: 0)
+            g.materials = [$0]
+            return SCNNode(geometry: g)
+        }
+        sceneView.prepare(warmUp) { _ in }
         message.text = "Slowly move your phone around\nand point it at the floor…"
     }
 
@@ -353,8 +405,9 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         }
         sound.play("throw", at: origin + dir * 0.4, volume: 0.45, reverb: 0.05)
         ballCount -= 1
+        lastThrow = CACurrentMediaTime()
         updateHUD()
-        if ballCount <= 0 { gameOver() }
+        if alert != .none { showGhostCount() }
     }
 
     func throwBall(from pos: V3, dir: V3) {
@@ -394,16 +447,121 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         score = 0
         streak = 0
         multiplier = 1
-        spawnTimer = 0.5
         running = true
         message.text = nil
         setTrackingGrids(visible: false)
         updateHUD()
+        enterStage(0)
+    }
+
+    // MARK: Stages
+
+    func enterStage(_ index: Int) {
+        stageIndex = index
+        stageTime = 0
+        spawnTimer = index == 0 ? 0.8 : 2.2      // a breath between stages
+        applyStageColors(duration: 1.8)
+        updateHUD()
+        updateMusicMix()
+
+        let color = stage.palette.color
+        let text = NSMutableAttributedString(string: "STAGE \(index + 1)\n", attributes: [
+            .font: UIFont.systemFont(ofSize: 18, weight: .semibold), .foregroundColor: color, .kern: 4])
+        text.append(NSAttributedString(string: stage.name, attributes: [
+            .font: UIFont.systemFont(ofSize: 34, weight: .heavy), .foregroundColor: UIColor.white, .kern: 2]))
+        if index > 0 {
+            text.append(NSAttributedString(string: "\n+\(Stage.clearBonus) balls", attributes: [
+                .font: UIFont.systemFont(ofSize: 20, weight: .bold), .foregroundColor: color]))
+        }
+        banner.attributedText = text
+        banner.layer.shadowColor = color.cgColor
+        banner.layer.removeAllAnimations()
+        banner.transform = CGAffineTransform(scaleX: 0.8, y: 0.8)
+        UIView.animate(withDuration: 0.4) { self.banner.alpha = 1; self.banner.transform = .identity }
+        UIView.animate(withDuration: 0.6, delay: 2.4, options: []) { self.banner.alpha = 0 }
+        playAhead("stage", volume: 0.8)
+    }
+
+    func applyStageColors(duration: CFTimeInterval) {
+        let color = stage.palette.color
+        panel.setAccent(color)
+        message.layer.shadowColor = color.cgColor
+        stageGlow.setColor(color, strength: 0.26, duration: duration)
+        SCNTransaction.begin()
+        SCNTransaction.animationDuration = duration
+        floorGrid.geometry?.firstMaterial?.multiply.contents = color
+        SCNTransaction.commit()
+    }
+
+    // MARK: Running out of balls
+
+    func updateMusicMix() {
+        guard running else { sound.setMusic([.pad: 0.9, .koto_a: 0.35]); return }
+        let melody: SoundEngine.Layer = stageIndex % 2 == 0 ? .koto_a : .koto_b
+        switch alert {
+        case .none: sound.setMusic([.pad: 0.8, melody: 0.8, .drive: 0.6])
+        case .low: sound.setMusic([.pad: 0.3, .drive: 0.35, .danger: 0.8])
+        case .critical: sound.setMusic([.drive: 0.15, .danger: 1])
+        }
+    }
+
+    func updateAlert(_ dt: Float) {
+        let new = running ? BallAlert(balls: ballCount) : .none
+        if new != alert {
+            let worse = new.rawValue > alert.rawValue
+            alert = new
+            alertPhase = 0
+            alertPulses = 0
+            updateMusicMix()
+            if worse {
+                heavyHaptic.impactOccurred()
+                playAhead("alarm", volume: 0.9)
+                showGhostCount()
+            }
+            if new == .none {
+                panel.setAlert(.none, pulse: 0)
+                UIView.animate(withDuration: 0.4) { self.dangerGlow.alpha = 0 }
+            }
+        }
+        guard alert != .none else { return }
+        alertPhase += dt * alert.rate
+        if alertPhase >= 1 {
+            alertPhase -= 1
+            alertPulses += 1
+            if alert == .critical || alertPulses % 2 == 0 { playAhead("alarm", volume: alert == .critical ? 0.7 : 0.45) }
+        }
+        let pulse = 0.5 - 0.5 * cos(alertPhase * 2 * .pi)
+        panel.setAlert(alert, pulse: pulse)
+        dangerGlow.alpha = CGFloat(alert == .critical ? 0.55 + 0.45 * pulse : 0.25 + 0.4 * pulse)
+    }
+
+    /// The remaining count, briefly, right where the player is aiming.
+    func showGhostCount() {
+        ghostCount.text = "\(ballCount)"
+        ghostCount.layer.removeAllAnimations()
+        ghostCount.alpha = 0.5
+        ghostCount.transform = CGAffineTransform(scaleX: 0.8, y: 0.8)
+        UIView.animate(withDuration: 0.7, delay: 0, options: [.curveEaseOut]) {
+            self.ghostCount.alpha = 0
+            self.ghostCount.transform = CGAffineTransform(scaleX: 1.25, y: 1.25)
+        }
+    }
+
+    /// Interface sounds come from just in front of the player.
+    func playAhead(_ name: String, volume: Float) {
+        guard let cam = cameraTransform else { return }
+        let p = cam * SIMD4<Float>(0, 0, -0.5, 1)
+        sound.play(name, at: V3(p.x, p.y, p.z), volume: volume, reverb: 0.1)
     }
 
     func gameOver() {
         running = false
-        message.text = "GAME OVER\n\nScore \(score)\n\nTap to play again"
+        playAhead("gameover", volume: 0.9)
+        updateAlert(0)
+        updateMusicMix()
+        banner.layer.removeAllAnimations()
+        banner.alpha = 0
+        message.text = "GAME OVER\n\nStage \(stageIndex + 1) · \(stage.name)\nScore \(score)\n\nTap to play again"
         setTrackingGrids(visible: true)
     }
 
@@ -421,7 +579,7 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
     }
 
     func updateHUD() {
-        panel.update(balls: ballCount, multiplier: multiplier, score: score)
+        panel.update(balls: ballCount, multiplier: multiplier, score: score, stage: stageIndex + 1)
     }
 
     // MARK: Spawning
@@ -437,7 +595,8 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         forward = simd_normalize(forward)
         let right = simd_normalize(simd_cross(forward, V3(0, 1, 0)))
 
-        let o = Obstacle.random(score: score)
+        let progress = min(stageTime / Stage.duration, 1)
+        let o = stage.makeObstacle()
         let lateral = Float.random(in: -0.8...0.8), vertical = Float.random(in: -0.4...0.35)
         var pos: V3 = camPos + forward * spawnDistance
         pos += right * lateral + V3(0, vertical, 0)
@@ -445,9 +604,14 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         // Aim at where the player is standing now, with a little scatter so some can be dodged.
         var target: V3 = camPos + right * Float.random(in: -0.3...0.3)
         target.y = max(target.y, pos.y - 0.3)
-        let speed = min(0.35 + Float(score) * 0.008, 0.95)
+        if o.standsOnFloor {
+            pos.y = floorY ?? camPos.y - 1.4
+            target.y = pos.y
+        }
+        let speed = Stage.speed(index: stageIndex, progress: progress)
         o.velocity = simd_normalize(target - pos) * speed
 
+        pos.y += o.pivotHeight
         o.root.simdWorldPosition = pos
         o.root.simdLook(at: V3(camPos.x, pos.y, camPos.z))
         o.root.opacity = 0
@@ -466,6 +630,7 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         guard let cam = cameraTransform else { return }
         let camPos = V3(cam.columns.3.x, cam.columns.3.y, cam.columns.3.z)
         sound.setListener(cam)
+        sound.updateMusic(dt)
 
         // The floor grid follows you, snapped to its cells so the lines stay put in the room.
         if let fy = floorY {
@@ -484,17 +649,24 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
 
         guard running else { return }
 
+        // The last ball still counts: the run ends only once it has had time to hit something.
+        if ballCount <= 0 && now - lastThrow > 2 { gameOver(); return }
+        updateAlert(dt)
+
+        stageTime += dt
+        panel.setProgress(min(stageTime / Stage.duration, 1))
+        if stageTime >= Stage.duration && ballCount > 0 {
+            ballCount += Stage.clearBonus
+            enterStage(stageIndex + 1)
+        }
+
         spawnTimer -= dt
         if spawnTimer <= 0 {
             spawnObstacle()
-            spawnTimer = max(0.9, 2.0 - Float(score) * 0.015)
+            spawnTimer = Stage.interval(index: stageIndex, progress: min(stageTime / Stage.duration, 1))
         }
 
-        for o in obstacles {
-            o.root.simdWorldPosition += o.velocity * dt
-            o.traveled += simd_length(o.velocity) * dt
-            if o.spinRate != 0 { o.root.simdLocalRotate(by: simd_quatf(angle: o.spinRate * dt, axis: o.spinAxis)) }
-        }
+        for o in obstacles { o.advance(dt) }
 
         // Ball vs glass
         for ball in balls {
@@ -578,12 +750,20 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         updateHUD()
     }
 
-    func smash(_ o: Obstacle, hitPart: GlassPart?, impactWorld: V3, dir: V3) {
-        o.broken = true
+    func smash(_ o: Obstacle, hitPart: GlassPart?, impactWorld: V3, dir: V3, whole: Bool = false) {
+        // A lattice loses only the pane that was hit; everything else shatters whole.
+        let breaking: [GlassPart]
+        if o.breaksPiecewise, !whole, let hit = hitPart {
+            breaking = [hit]
+            o.parts.removeAll { $0 === hit }
+        } else {
+            breaking = o.parts
+        }
+        o.broken = whole || !o.breaksPiecewise || o.parts.isEmpty
         playShatterSound(o, at: impactWorld)
         let root = sceneView.scene.rootNode
         let budget: Float = liveShards > 220 ? 0.35 : (liveShards > 120 ? 0.65 : 1)
-        for part in o.parts {
+        for part in breaking {
             let primary = part === hitPart
             let impactLocal = simd_clamp(part.node.simdConvertPosition(impactWorld, from: nil), part.lo, part.hi)
             let dirLocal = part.node.simdConvertVector(dir, from: nil)
@@ -591,26 +771,26 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
             let total = max(3, Int(Float(primary ? 22 : 9) * sizeFactor * budget))
             let pieces = part.mesh.fracture(impact: impactLocal, direction: dirLocal,
                                             radial: primary ? 4 : 2, total: total)
-            spawnShards(pieces, from: part.node, material: o.material, impactWorld: impactWorld,
+            spawnShards(pieces, from: part.node, material: o.material, edge: o.palette.shardEdge, impactWorld: impactWorld,
                         dir: dir, inherit: o.velocity)
         }
 
         let fx = SCNNode()
         fx.simdWorldPosition = impactWorld
-        let tint = o.kind == .bonus ? UIColor(red: 0.85, green: 0.75, blue: 1, alpha: 1)
-                                    : UIColor(red: 0.7, green: 0.95, blue: 1, alpha: 1)
+        let tint = o.kind == .bonus ? o.palette.gemColor : o.palette.color
         fx.addParticleSystem(Visuals.splinterBurst(count: Int(140 * budget), colliders: [floorCollider], color: tint))
         fx.addParticleSystem(Visuals.impactSparks())
         root.addChildNode(fx)
         fx.runAction(.sequence([.wait(duration: 2.5), .removeFromParentNode()]))
-        let flashNode = Visuals.impactFlash(size: 0.5)
+        let flashNode = Visuals.impactFlash(size: 0.5, color: tint)
         flashNode.simdWorldPosition = impactWorld
         root.addChildNode(flashNode)
 
-        o.root.removeFromParentNode()
+        breaking.forEach { $0.node.removeFromParentNode() }
+        if o.broken { o.root.removeFromParentNode() }
     }
 
-    func spawnShards(_ pieces: [ConvexMesh], from part: SCNNode, material: SCNMaterial,
+    func spawnShards(_ pieces: [ConvexMesh], from part: SCNNode, material: SCNMaterial, edge: SCNMaterial,
                      impactWorld: V3, dir: V3, inherit: V3) {
         let root = sceneView.scene.rootNode
         let partRotation = part.simdWorldOrientation
@@ -622,7 +802,7 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
             node.castsShadow = false
             node.simdWorldOrientation = partRotation
             node.simdWorldPosition = part.simdConvertPosition(c, to: nil)
-            node.addChildNode(SCNNode(geometry: local.edgeLines(Visuals.shardEdge)))
+            node.addChildNode(SCNNode(geometry: local.edgeLines(edge)))
 
             let size = local.extent
             let body = SCNPhysicsBody(type: .dynamic, shape: SCNPhysicsShape(geometry: geo, options: [
@@ -673,11 +853,11 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         switch o.kind {
         case .bonus:
             sound.play("tink", at: p, volume: 1, pitch: 1.25)
-        case .pane:
+        case .pane, .lattice:
             sound.play("shatter", at: p, volume: 0.9, pitch: 1.05)
-        case .diamond:
+        case .diamond, .pendulum:
             sound.play("shatter", at: p, volume: 1, pitch: 0.92)
-        case .cluster, .tunnel:
+        case .cluster, .tunnel, .rotor, .pillars, .orbit:
             // Big obstacles: two overlapping breaks for a fuller, longer crash.
             sound.play("shatter", at: p, volume: 1, pitch: 0.9)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) {
@@ -725,7 +905,7 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
     func playerHit(by o: Obstacle, part: GlassPart, camPos: V3) {
         let center = part.node.simdConvertPosition((part.lo + part.hi) / 2, to: nil)
         let toward = simd_length(o.velocity) > 1e-4 ? simd_normalize(o.velocity) : .zero
-        smash(o, hitPart: part, impactWorld: center, dir: toward)
+        smash(o, hitPart: part, impactWorld: center, dir: toward, whole: true)
         sound.play("crash", at: camPos + V3(0, -0.1, 0), volume: 1, reverb: 0.3)
         ballCount = max(0, ballCount - 10)
         streak = 0
