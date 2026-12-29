@@ -24,7 +24,7 @@ struct Threat {
         let seconds = distance / closing
         let level = p.y / max(simd_length(SIMD2(p.x, p.z)), 0.3) / tanV
         return Threat(side: side, urgency: simd_clamp(1 - (seconds - 1) / 7, 0.15, 1),
-                      height: simd_clamp(0.5 - 0.5 * level, 0.24, 0.8))
+                      height: simd_clamp(0.5 - 0.5 * level, 0.3, 0.8))   // clear of the panel and pause button
     }
 }
 

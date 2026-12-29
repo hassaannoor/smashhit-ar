@@ -192,7 +192,20 @@ struct ConvexMesh {
 
     /// Flat-shaded triangle geometry with outward-facing normals.
     func geometry(_ materials: [SCNMaterial]) -> SCNGeometry {
+        ConvexMesh.geometry([(self, matrix_identity_float4x4)], materials)
+    }
+
+    /// Several meshes, each with its own transform, merged into one geometry (one draw call).
+    static func geometry(_ meshes: [(mesh: ConvexMesh, transform: simd_float4x4)], _ materials: [SCNMaterial]) -> SCNGeometry {
         var pos: [SCNVector3] = [], nor: [SCNVector3] = [], idx: [Int32] = []
+        for m in meshes { m.mesh.append(m.transform, &pos, &nor, &idx) }
+        let g = SCNGeometry(sources: [SCNGeometrySource(vertices: pos), SCNGeometrySource(normals: nor)],
+                            elements: [SCNGeometryElement(indices: idx, primitiveType: .triangles)])
+        g.materials = materials
+        return g
+    }
+
+    private func append(_ t: simd_float4x4, _ pos: inout [SCNVector3], _ nor: inout [SCNVector3], _ idx: inout [Int32]) {
         let c = centroid
         for face in faces where face.count >= 3 {
             var f = face
@@ -207,13 +220,14 @@ struct ConvexMesh {
             let fc = f.reduce(V3.zero, +) / Float(f.count)
             if simd_dot(nrm, fc - c) < 0 { f.reverse(); nrm = -nrm }
             let base = Int32(pos.count)
-            for v in f { pos.append(SCNVector3(v)); nor.append(SCNVector3(nrm)) }
+            let n4 = t * SIMD4(nrm, 0), n = SCNVector3(V3(n4.x, n4.y, n4.z))     // rotations only, so normals stay unit length
+            for v in f {
+                let p = t * SIMD4(v, 1)
+                pos.append(SCNVector3(V3(p.x, p.y, p.z)))
+                nor.append(n)
+            }
             for i in 1..<(f.count - 1) { idx += [base, base + Int32(i), base + Int32(i + 1)] }
         }
-        let g = SCNGeometry(sources: [SCNGeometrySource(vertices: pos), SCNGeometrySource(normals: nor)],
-                            elements: [SCNGeometryElement(indices: idx, primitiveType: .triangles)])
-        g.materials = materials
-        return g
     }
 
     /// Unique edges of the mesh (shared face edges listed once).

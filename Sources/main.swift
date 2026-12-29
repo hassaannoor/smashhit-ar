@@ -1,7 +1,7 @@
 // SmashAR — an ARKit glass-smashing game.
 // Crystal obstacles float toward you in your room. Tap to throw metal balls and shatter them.
 // Balls bounce off your real floor. Gems give +3 balls; every 8 smashes in a row raises the
-// multiplier (more balls per throw). Let glass reach you and you lose 10 balls. The run moves
+// multiplier (more balls per throw). Let glass reach you and you lose 5 balls. The run moves
 // continuously through stages, each with its own colours and obstacles (see Stages.swift), and
 // gets harder as the score grows. Everything stays within 90 degrees of where the player faced at
 // the start (see PlayArc.swift).
@@ -19,9 +19,11 @@ enum Category {
 
 final class Ball {
     let node: SCNNode
+    let shadow = Visuals.ballShadow()
     var lastPos: V3
-    let born: CFTimeInterval
+    var born: CFTimeInterval
     init(node: SCNNode, born: CFTimeInterval) {
+        shadow.isHidden = true
         self.node = node; self.lastPos = node.simdWorldPosition; self.born = born
     }
 }
@@ -38,8 +40,13 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
     let gameOverView = GameOverView()
     let cracks = CrackOverlay()
     let blindSpots = BlindSpotView()
+    let pauseView = PauseView()
+    let pauseButton = UIButton(type: .system)
+    var pausedAt: CFTimeInterval?
+    let crashCost = 5
     var spawnCount = 0
     var spawnBag: [Obstacle.Kind] = []
+    var nextTrackReady = false
     /// Set when a run starts.
     var playArc: PlayArc?
     var difficulty: Float { Stage.difficulty(score: score) }
@@ -70,6 +77,8 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
     var spawnTimer: Float = 0
     var displayLink: CADisplayLink?
     var liveShards = 0
+    var shardLimit = 150
+    var detectingPlanes = false
     let sound = SoundEngine()
     var lastContactSound: [ObjectIdentifier: CFTimeInterval] = [:]
     var tinkWindowStart: CFTimeInterval = 0
@@ -81,7 +90,6 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
     var estimatedFloorY: Float?
     var floorY: Float? { floorHeights.values.min() ?? estimatedFloorY }
     let floorGrid = SCNNode()
-    let shadowCatcher = SCNNode()
     let floorCollider = SCNNode()
 
     let ballRadius: Float = 0.035
@@ -102,7 +110,11 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         sceneView.frame = view.bounds
         sceneView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         sceneView.automaticallyUpdatesLighting = true
-        sceneView.antialiasingMode = .multisampling4X
+        // Full native resolution is 3x; drawing glass and bloom at 2x is less than half the pixels
+        // and hard to tell apart on a phone.
+        sceneView.antialiasingMode = .multisampling2X
+        sceneView.contentScaleFactor = min(UIScreen.main.scale, 2)
+        sceneView.preferredFramesPerSecond = 60
         sceneView.session.delegate = self
         sceneView.delegate = self
         sceneView.scene.physicsWorld.gravity = SCNVector3(0, -6.0, 0)
@@ -171,11 +183,40 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         cracks.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         view.addSubview(cracks)
 
+        pauseButton.translatesAutoresizingMaskIntoConstraints = false
+        pauseButton.setImage(UIImage(systemName: "pause.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .bold)), for: .normal)
+        pauseButton.tintColor = .white
+        pauseButton.backgroundColor = UIColor(red: 0.02, green: 0.06, blue: 0.12, alpha: 0.55)
+        pauseButton.layer.cornerRadius = 22
+        pauseButton.layer.borderWidth = 1.5
+        pauseButton.accessibilityLabel = "Pause"
+        pauseButton.isHidden = true
+        pauseButton.addTarget(self, action: #selector(pauseGame), for: .touchUpInside)
+        view.addSubview(pauseButton)
+        pauseView.frame = view.bounds
+        pauseView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        pauseView.onResume = { [weak self] in self?.resumeGame() }
+        pauseView.onRestart = { [weak self] in self?.resumeGame(); self?.startGame() }
+        pauseView.onStats = { [weak self] in
+            guard let self = self else { return }
+            self.sceneView.showsStatistics.toggle()
+            self.pauseView.setStats(on: self.sceneView.showsStatistics)
+        }
+        view.addSubview(pauseView)
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(pauseGame), name: UIApplication.willResignActiveNotification, object: nil)
+        center.addObserver(self, selector: #selector(thermalChanged), name: ProcessInfo.thermalStateDidChangeNotification, object: nil)
+        applyQuality()
+
         NSLayoutConstraint.activate([
             panel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 4),
             panel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             panel.widthAnchor.constraint(equalTo: view.widthAnchor, multiplier: 0.94),
             panel.heightAnchor.constraint(equalToConstant: 108),
+            pauseButton.topAnchor.constraint(equalTo: panel.bottomAnchor, constant: -16),
+            pauseButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -14),
+            pauseButton.widthAnchor.constraint(equalToConstant: 44),
+            pauseButton.heightAnchor.constraint(equalToConstant: 44),
             banner.topAnchor.constraint(equalTo: panel.bottomAnchor, constant: 36),
             banner.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             ghostCount.centerXAnchor.constraint(equalTo: view.centerXAnchor),
@@ -205,12 +246,10 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
             message.text = "ARKit world tracking\nis not supported on this device."
             return
         }
-        let config = ARWorldTrackingConfiguration()
-        config.environmentTexturing = .automatic
-        config.planeDetection = [.horizontal, .vertical]
-        sceneView.session.run(config)
+        setPlaneDetection(true)
 
         let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
+        link.preferredFramesPerSecond = 60
         link.add(to: .main, forMode: .common)
         displayLink = link
     }
@@ -221,6 +260,30 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         displayLink?.invalidate()
     }
 
+    /// Looking for surfaces is constant work for the phone, so it stops once a run has a floor.
+    /// Surfaces already found are kept.
+    func setPlaneDetection(_ on: Bool) {
+        guard on != detectingPlanes else { return }
+        detectingPlanes = on
+        let config = ARWorldTrackingConfiguration()
+        config.environmentTexturing = .automatic
+        config.planeDetection = on ? [.horizontal, .vertical] : []
+        sceneView.session.run(config)
+    }
+
+    // MARK: Heat
+
+    @objc func thermalChanged() { DispatchQueue.main.async { self.applyQuality() } }
+
+    /// When the phone reports that it is getting hot, trade some detail for a steady frame rate.
+    func applyQuality() {
+        let state = ProcessInfo.processInfo.thermalState
+        let hot = state == .serious || state == .critical
+        sceneView.contentScaleFactor = min(UIScreen.main.scale, hot ? 1.5 : 2)
+        sceneView.preferredFramesPerSecond = state == .critical ? 30 : 60
+        shardLimit = hot ? 70 : 150
+    }
+
     // MARK: Scene setup
 
     func setupLighting() {
@@ -228,13 +291,7 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         let sun = SCNLight()
         sun.type = .directional
         sun.intensity = 600
-        sun.castsShadow = true
-        sun.shadowMode = .deferred
-        sun.shadowColor = UIColor(white: 0, alpha: 0.55)
-        sun.shadowRadius = 6
-        sun.shadowSampleCount = 8
-        sun.shadowMapSize = CGSize(width: 2048, height: 2048)
-        sun.automaticallyAdjustsShadowProjection = true
+        sun.castsShadow = false      // balls have their own cheap shadow, see Visuals.ballShadow
         let sunNode = SCNNode()
         sunNode.light = sun
         sunNode.eulerAngles = SCNVector3(-Float.pi / 2 + 0.3, 0.4, 0)
@@ -260,16 +317,6 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         floorGrid.opacity = 0
         root.addChildNode(floorGrid)
 
-        let catcher = SCNPlane(width: 30, height: 30)
-        let shadowMat = SCNMaterial()
-        shadowMat.lightingModel = .shadowOnly
-        catcher.materials = [shadowMat]
-        shadowCatcher.geometry = catcher
-        shadowCatcher.eulerAngles.x = -.pi / 2
-        shadowCatcher.castsShadow = false
-        shadowCatcher.isHidden = true
-        root.addChildNode(shadowCatcher)
-
         // Invisible slab whose top surface is the real floor. Balls, shards and splinters bounce off it.
         let slab = SCNBox(width: 60, height: 0.2, length: 60, chamferRadius: 0)
         let invisible = SCNMaterial()
@@ -292,8 +339,6 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         guard let y = floorY else { return }
         floorCollider.simdPosition = V3(0, y - 0.1, 0)
         floorCollider.physicsBody?.resetTransform()
-        shadowCatcher.simdPosition = V3(0, y + 0.001, 0)
-        shadowCatcher.isHidden = false
         if floorGrid.opacity == 0 && !floorGrid.hasActions {
             floorGrid.runAction(.fadeOpacity(to: 1, duration: 0.6))
         }
@@ -353,6 +398,7 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
                 self.floorHeights[plane.identifier] = y
                 self.estimatedFloorY = nil
                 self.applyFloor()
+                if self.running { self.setPlaneDetection(false) }
                 if first {
                     self.haptic.impactOccurred()
                     if self.trackingReady && !self.running { self.showTitle() }
@@ -410,7 +456,7 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
     // MARK: Input
 
     @objc func handleTap(_ g: UITapGestureRecognizer) {
-        guard trackingReady else { return }
+        guard trackingReady, pausedAt == nil else { return }
         if !running {
             if CACurrentMediaTime() - gameOverAt > restartDelay { startGame() }
             return
@@ -463,7 +509,9 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         body.velocity = SCNVector3(dir * 9 + V3(0, 0.8, 0))
         node.physicsBody = body
         sceneView.scene.rootNode.addChildNode(node)
-        balls.append(Ball(node: node, born: CACurrentMediaTime()))
+        let ball = Ball(node: node, born: CACurrentMediaTime())
+        sceneView.scene.rootNode.addChildNode(ball.shadow)
+        balls.append(ball)
     }
 
     // MARK: Game flow
@@ -476,11 +524,13 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
             estimatedFloorY = cam.columns.3.y - 1.4
             applyFloor()
         }
+        if !floorHeights.isEmpty { setPlaneDetection(false) }
         ballCount = 25
         score = 0
         streak = 0
         multiplier = 1
         running = true
+        pauseButton.isHidden = false
         message.text = nil
         gameOverView.hide()
         cracks.clear()
@@ -494,6 +544,43 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         enterStage(0)
     }
 
+    // MARK: Pause
+
+    /// Also called when the app is interrupted: a phone call, Control Centre, switching apps.
+    @objc func pauseGame() {
+        guard running, pausedAt == nil else { return }
+        pausedAt = CACurrentMediaTime()
+        setFrozen(true)
+        sound.pause()
+        sceneView.preferredFramesPerSecond = 30
+        UIApplication.shared.isIdleTimerDisabled = false
+        pauseButton.isHidden = true
+        pauseView.show(stage: stageIndex + 1, stageName: stage.name, color: stage.palette.color)
+    }
+
+    func resumeGame() {
+        guard let since = pausedAt else { return }
+        // Anything timed by the clock carries on as if no time had passed.
+        let gap = CACurrentMediaTime() - since
+        pausedAt = nil
+        lastThrow += gap
+        balls.forEach { $0.born += gap }
+        // The player may have moved: do not count that as walking through the glass.
+        for o in obstacles { o.parts.forEach { $0.lastCamLocal = nil } }
+        setFrozen(false)
+        sound.resume()
+        applyQuality()
+        UIApplication.shared.isIdleTimerDisabled = true
+        pauseButton.isHidden = false
+        pauseView.hide()
+    }
+
+    /// Stops physics, particles and animations in the scene. The camera picture stays live.
+    private func setFrozen(_ frozen: Bool) {
+        sceneView.scene.physicsWorld.speed = frozen ? 0 : 1
+        sceneView.scene.rootNode.isPaused = frozen
+    }
+
     // MARK: Stages
 
     func enterStage(_ index: Int) {
@@ -504,6 +591,7 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         applyStageColors(duration: 1.8)
         updateHUD()
         updateMusicMix()
+        nextTrackReady = false
 
         let color = stage.palette.color
         let text = NSMutableAttributedString(string: "STAGE \(index + 1)\n", attributes: [
@@ -526,6 +614,7 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
     func applyStageColors(duration: CFTimeInterval) {
         let color = stage.palette.color
         panel.setAccent(color)
+        pauseButton.layer.borderColor = color.cgColor
         cracks.accent = color
         message.layer.shadowColor = color.cgColor
         stageGlow.setColor(color, strength: 0.26, duration: duration)
@@ -538,12 +627,11 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
     // MARK: Running out of balls
 
     func updateMusicMix() {
-        guard running else { sound.setMusic([.pad: 1]); return }
-        let melody: SoundEngine.Layer = stageIndex % 2 == 0 ? .lead_a : .lead_b
+        guard running else { sound.setMusic(["title": 1]); return }
         switch alert {
-        case .none: sound.setMusic([.pad: 0.7, melody: 0.8, .drive: 0.75])
-        case .low: sound.setMusic([.drive: 0.4, .danger: 0.8])
-        case .critical: sound.setMusic([.danger: 1])
+        case .none: sound.setMusic([Stage.track(stageIndex): 1])
+        case .low: sound.setMusic(["danger": 0.8])
+        case .critical: sound.setMusic(["danger": 1])
         }
     }
 
@@ -599,6 +687,8 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
     func gameOver() {
         guard running else { return }
         running = false
+        pauseButton.isHidden = true
+        setPlaneDetection(true)
         gameOverAt = CACurrentMediaTime()
         cracks.healsOverTime = false
         blindSpots.clear()
@@ -630,7 +720,7 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
 
     func clearAll() {
         obstacles.forEach { $0.root.removeFromParentNode() }
-        balls.forEach { $0.node.removeFromParentNode() }
+        balls.forEach { $0.node.removeFromParentNode(); $0.shadow.removeFromParentNode() }
         obstacles.removeAll(); balls.removeAll()
     }
 
@@ -698,6 +788,7 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         let now = link.timestamp
         let dt = lastTime == 0 ? 0 : Float(min(now - lastTime, 0.05))
         lastTime = now
+        guard pausedAt == nil else { return }
         configureCameraIfNeeded()
         cracks.update(CGFloat(dt))
         guard let cam = cameraTransform else { return }
@@ -715,10 +806,13 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         balls.removeAll { b in
             let expired = now - b.born > 6 || b.node.presentation.simdWorldPosition.y < (floorY ?? -10) - 1
             if expired {
+                b.shadow.removeFromParentNode()
                 b.node.runAction(.sequence([.fadeOut(duration: 0.3), .removeFromParentNode()]))
             }
             return expired
         }
+
+        updateBallShadows()
 
         guard running else { return }
 
@@ -733,6 +827,11 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
             enterStage(stageIndex + 1)
         }
 
+        if stageTime > 15 && !nextTrackReady {
+            nextTrackReady = true
+            sound.prepare(Stage.track(stageIndex + 1))
+        }
+
         spawnTimer -= dt
         if spawnTimer <= 0 {
             spawnTimer = Stage.interval(difficulty)
@@ -744,7 +843,8 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         // Ball vs glass
         for ball in balls {
             let pos = ball.node.presentation.simdWorldPosition
-            for o in obstacles where !o.broken {
+            let step = simd_distance(pos, ball.lastPos) + 0.1
+            for o in obstacles where !o.broken && simd_distance(pos, o.boundWorldCenter) < o.reach + step {
                 for part in o.parts {
                     let a = part.node.simdConvertPosition(ball.lastPos, from: nil)
                     let b = part.node.simdConvertPosition(pos, from: nil)
@@ -761,7 +861,7 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         }
 
         // Glass vs player
-        for o in obstacles where !o.broken && o.kind != .bonus {
+        for o in obstacles where !o.broken && o.kind != .bonus && simd_distance(camPos, o.boundWorldCenter) < o.reach + 0.6 {
             for part in o.parts {
                 let local = part.node.simdConvertPosition(camPos, from: nil)
                 defer { part.lastCamLocal = local }
@@ -782,6 +882,20 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         }
         obstacles.removeAll { $0.broken }
         if running { updateBlindSpots(dt) }
+    }
+
+    /// Keeps each ball's shadow on the floor below it: tight and dark near the floor, wide and faint above.
+    func updateBallShadows() {
+        guard let fy = floorY else { return }
+        for b in balls {
+            let p = b.node.presentation.simdWorldPosition, h = max(0, p.y - fy - ballRadius)
+            b.shadow.isHidden = h > 1.6
+            guard h <= 1.6 else { continue }
+            let size = ballRadius * 2 * (1.5 + h * 1.8)
+            b.shadow.simdPosition = V3(p.x, fy + 0.004, p.z)
+            b.shadow.simdScale = V3(size, size, 1)
+            b.shadow.opacity = CGFloat(0.9 * (1 - h / 1.6))
+        }
     }
 
     /// Works out which obstacles are heading for the player from outside the screen.
@@ -852,7 +966,7 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         o.broken = whole || !o.breaksPiecewise || o.parts.isEmpty
         playShatterSound(o, at: impactWorld)
         let root = sceneView.scene.rootNode
-        let budget: Float = liveShards > 220 ? 0.35 : (liveShards > 120 ? 0.65 : 1)
+        let budget: Float = liveShards > shardLimit ? 0.35 : (liveShards > shardLimit / 2 ? 0.65 : 1)
         for part in breaking {
             let primary = part === hitPart
             let impactLocal = simd_clamp(part.node.simdConvertPosition(impactWorld, from: nil), part.lo, part.hi)
@@ -863,7 +977,7 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
             let total = tiny ? 2 : max(3, Int(Float(primary ? 22 : 9) * sizeFactor * budget))
             let pieces = part.mesh.fracture(impact: impactLocal, direction: dirLocal,
                                             radial: primary ? 4 : (tiny ? 1 : 2), total: total)
-            spawnShards(pieces, from: part.node, material: o.material, edge: o.palette.shardEdge, impactWorld: impactWorld,
+            spawnShards(pieces, from: part.node, material: o.shardMaterial, edge: o.palette.shardEdge, impactWorld: impactWorld,
                         dir: dir, inherit: o.velocity)
         }
 
@@ -879,7 +993,7 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         root.addChildNode(flashNode)
 
         breaking.forEach { $0.node.removeFromParentNode() }
-        if o.broken { o.root.removeFromParentNode() }
+        if o.broken { o.root.removeFromParentNode() } else { o.rebuildDisplay() }
     }
 
     func spawnShards(_ pieces: [ConvexMesh], from part: SCNNode, material: SCNMaterial, edge: SCNMaterial,
@@ -899,15 +1013,16 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
             node.addChildNode(outline)
 
             let size = local.extent
-            if size > 0.05 { node.addChildNode(Visuals.shadowCaster(for: geo)) }   // slivers would not show
-            let body = SCNPhysicsBody(type: .dynamic, shape: SCNPhysicsShape(geometry: geo, options: [
-                .type: SCNPhysicsShape.ShapeType.convexHull,
-                .collisionMargin: 0.002,
-            ]))
+            // Slivers too small to tell apart collide as plain boxes, which is much cheaper.
+            let big = size > 0.08, b = local.bounds, d = b.hi - b.lo
+            let shape = big
+                ? SCNPhysicsShape(geometry: geo, options: [.type: SCNPhysicsShape.ShapeType.convexHull, .collisionMargin: 0.002])
+                : SCNPhysicsShape(geometry: SCNBox(width: CGFloat(d.x * 0.7), height: CGFloat(d.y * 0.7), length: CGFloat(d.z * 0.7), chamferRadius: 0))
+            let body = SCNPhysicsBody(type: .dynamic, shape: shape)
             body.mass = CGFloat(max(0.01, size * 0.2))
             body.categoryBitMask = Category.shard
             body.collisionBitMask = Category.floor
-            body.contactTestBitMask = Category.floor
+            if size > 0.04 { body.contactTestBitMask = Category.floor }     // only these are heard and felt
             body.restitution = 0.3
             body.friction = 0.7
             body.rollingFriction = 0.2
@@ -1030,7 +1145,7 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         crackScreen(o, part: part, partCenter: center)
         smash(o, hitPart: part, impactWorld: center, dir: toward, whole: true)
         sound.play("crash", at: camPos + V3(0, -0.1, 0), volume: 1, reverb: 0.3)
-        ballCount = max(0, ballCount - 10)
+        ballCount = max(0, ballCount - crashCost)
         streak = 0
         multiplier = 1
         heavyHaptic.impactOccurred()

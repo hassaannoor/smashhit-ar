@@ -1,6 +1,8 @@
 // Obstacle types: satellites, stars, snowflakes, gyroscopes, panes, diamonds, crystal clusters, tunnel frames, rotors, pillars, pendulums,
 // orbits, lattices and bonus gems. Which ones appear depends on the stage (see Stages.swift).
 // Every breakable piece is a GlassPart backed by a ConvexMesh so it can be fractured on impact.
+// Parts carry no geometry of their own: the whole obstacle is drawn as two merged meshes, one for
+// the glass and one for its glowing lines.
 
 import SceneKit
 import simd
@@ -10,9 +12,11 @@ final class GlassPart {
     let mesh: ConvexMesh
     /// Collision box in the part's local space.
     let lo: V3, hi: V3
+    let edge: Float
     var lastCamLocal: V3?
 
-    init(node: SCNNode, mesh: ConvexMesh, hitShrink: Float) {
+    init(node: SCNNode, mesh: ConvexMesh, edge: Float, hitShrink: Float) {
+        self.edge = edge
         self.node = node
         self.mesh = mesh
         let b = mesh.bounds, c = (b.lo + b.hi) / 2, h = (b.hi - b.lo) / 2 * hitShrink
@@ -38,6 +42,14 @@ final class Obstacle {
     /// Rough radius, used to keep obstacles above the floor.
     var radius: Float = 0.3
     let palette: Palette
+
+    private let glassNode = SCNNode(), barNode = SCNNode()
+    /// Glowing lines that belong to no part: rings, struts, cables.
+    private var lines: [(a: V3, b: V3, thickness: Float)] = []
+    /// A sphere round every part, in local space, to rule out most collision tests cheaply.
+    private var boundCenter = V3.zero
+    private(set) var reach: Float = 0
+    var boundWorldCenter: V3 { root.simdConvertPosition(boundCenter, to: nil) }
 
     /// Stands on the floor and slides along it instead of floating.
     var standsOnFloor = false
@@ -79,20 +91,42 @@ final class Obstacle {
     }
 
     var material: SCNMaterial { kind == .bonus ? palette.gemGlass : palette.glass }
+    var shardMaterial: SCNMaterial { kind == .bonus ? palette.gemGlass : palette.shardGlass }
     var edgeMaterial: SCNMaterial { kind == .bonus ? palette.gemEdge : palette.edge }
 
     @discardableResult
     func addPart(_ mesh: ConvexMesh, transform: simd_float4x4 = matrix_identity_float4x4,
                  edge: Float = 0.006, hitShrink: Float = 1) -> GlassPart {
-        let node = SCNNode(geometry: mesh.geometry([material]))
+        let node = SCNNode()
         node.simdTransform = transform
-        node.castsShadow = false
-        node.addChildNode(Visuals.edgeBars(mesh.edges, thickness: edge,
-                                           material: edgeMaterial))
         root.addChildNode(node)
-        let part = GlassPart(node: node, mesh: mesh, hitShrink: hitShrink)
+        let part = GlassPart(node: node, mesh: mesh, edge: edge, hitShrink: hitShrink)
         parts.append(part)
         return part
+    }
+
+    private func addLines(_ edges: [(V3, V3)], thickness: Float) {
+        lines += edges.map { ($0.0, $0.1, thickness) }
+    }
+
+    /// Rebuilds the merged meshes from the parts that are left.
+    func rebuildDisplay() {
+        guard !parts.isEmpty else { return }
+        glassNode.geometry = ConvexMesh.geometry(parts.map { ($0.mesh, $0.node.simdTransform) }, [material])
+        var bars = lines
+        for p in parts {
+            let t = p.node.simdTransform
+            func world(_ v: V3) -> V3 { let q = t * SIMD4(v, 1); return V3(q.x, q.y, q.z) }
+            bars += p.mesh.edges.map { (world($0.0), world($0.1), p.edge) }
+        }
+        barNode.geometry = Visuals.barGeometry(bars, material: edgeMaterial)
+    }
+
+    private func finish() {
+        for n in [glassNode, barNode] { n.castsShadow = false; root.addChildNode(n) }
+        rebuildDisplay()
+        boundCenter = parts.reduce(V3.zero) { $0 + $1.node.simdPosition } / Float(parts.count)
+        reach = parts.map { simd_distance($0.node.simdPosition, boundCenter) + $0.mesh.extent }.max() ?? 0
     }
 
     // MARK: Factory
@@ -115,6 +149,7 @@ final class Obstacle {
         case .lattice: o.buildLattice()
         case .bonus: o.buildBonus()
         }
+        o.finish()
         return o
     }
 
@@ -145,9 +180,8 @@ final class Obstacle {
         }
         // Antenna and struts are only light; they do not collide.
         let mast = V3(0, 0.32, 0)
-        root.addChildNode(Visuals.edgeBars([(V3(0, 0.2, 0), mast), (mast, V3(-0.05, 0.37, 0)), (mast, V3(0.05, 0.37, 0)),
-                                            (V3(-0.12, 0, 0), V3(0.12, 0, 0))],
-                                           thickness: 0.005, material: palette.edge))
+        addLines([(V3(0, 0.2, 0), mast), (mast, V3(-0.05, 0.37, 0)), (mast, V3(0.05, 0.37, 0)),
+                                            (V3(-0.12, 0, 0), V3(0.12, 0, 0))], thickness: 0.005)
         spinAxis = simd_normalize(V3(0.12, 0.2, 1))
         spinRate = .random(in: 0.35...0.6) * (Bool.random() ? 1 : -1)
         radius = 0.45
@@ -208,8 +242,7 @@ final class Obstacle {
             let a = Float(k) / 40 * 2 * .pi
             return V3(0, cos(a), sin(a)) * (r - w)
         }
-        root.addChildNode(Visuals.edgeBars((0..<40).map { (ring[$0], ring[($0 + 1) % 40]) },
-                                           thickness: 0.004, material: palette.edge))
+        addLines((0..<40).map { (ring[$0], ring[($0 + 1) % 40]) }, thickness: 0.004)
         spinAxis = simd_normalize(V3(0.35, 1, 0))
         spinRate = .random(in: 0.8...1.3) * (Bool.random() ? 1 : -1)
         radius = r + w / 2
@@ -233,16 +266,16 @@ final class Obstacle {
         let outline = shapes.randomElement()!.map { $0 * s }
         let depth = Float.random(in: 0.07...0.11), n = outline.count
         let tilt = Obstacle.roll(.random(in: -0.25...0.25))
-        let part = addPart(.plate(outline, depth: depth, bevel: 0.82), transform: simd_float4x4(tilt), edge: 0.007, hitShrink: 0.92)
+        addPart(.plate(outline, depth: depth, bevel: 0.82), transform: simd_float4x4(tilt), edge: 0.007, hitShrink: 0.92)
         // The etching: a star inside the rim, joined to its corners.
-        var lines: [(V3, V3)] = []
+        var etching: [(V3, V3)] = []
         for i in 0..<n {
             let a = outline[i], b = outline[(i + 1) % n], z = -depth / 2
             let corner = V3(a.x * 0.82, a.y * 0.82, z), next = V3(b.x * 0.82, b.y * 0.82, z)
             let m = (a + b) / 2 * 0.36
-            lines += [(corner, V3(m.x, m.y, z)), (V3(m.x, m.y, z), next)]
+            etching += [(corner, V3(m.x, m.y, z)), (V3(m.x, m.y, z), next)]
         }
-        part.node.addChildNode(Visuals.edgeBars(lines, thickness: 0.004, material: palette.edge))
+        addLines(etching.map { (tilt.act($0.0), tilt.act($0.1)) }, thickness: 0.004)
         spinAxis = V3(0, 0, 1)
         spinRate = .random(in: 0.15...0.35) * (Bool.random() ? 1 : -1)
         radius = 0.4 * s
@@ -296,10 +329,7 @@ final class Obstacle {
         for i in 1...8 {
             let sz = (s - b) * pow(0.8, Float(i)), h = sz / 2, z = 0.07 * Float(i)
             let corners = [V3(-h, -h, z), V3(h, -h, z), V3(h, h, z), V3(-h, h, z)]
-            let ring = Visuals.edgeBars((0..<4).map { (corners[$0], corners[($0 + 1) % 4]) },
-                                        thickness: 0.006, material: palette.edge)
-            ring.opacity = CGFloat(1 - Float(i) * 0.1)
-            root.addChildNode(ring)
+            addLines((0..<4).map { (corners[$0], corners[($0 + 1) % 4]) }, thickness: 0.006 * (1 - Float(i) * 0.09))
         }
         spinAxis = V3(0, 0, 1)
         spinRate = .random(in: 0.15...0.35) * (Bool.random() ? 1 : -1)
@@ -342,8 +372,7 @@ final class Obstacle {
         addPart(.box(V3(w, h, 0.08)), transform: Obstacle.at(V3(0, -pivotHeight, 0)), edge: 0.008)
         addPart(.octahedron(V3(0.1, 0.12, 0.1)), transform: Obstacle.at(V3(0, -pivotHeight - h / 2 - 0.1, 0)), hitShrink: 0.8)
         // The cable is only light; it does not collide.
-        root.addChildNode(Visuals.edgeBars([(V3(0, 0, 0), V3(0, -pivotHeight + h / 2, 0))],
-                                           thickness: 0.006, material: palette.edge))
+        addLines([(V3(0, 0, 0), V3(0, -pivotHeight + h / 2, 0))], thickness: 0.006)
         swingAmplitude = 0.6
         swingRate = .random(in: 1.6...2.2)
         radius = h / 2 + 0.22
@@ -358,8 +387,7 @@ final class Obstacle {
             let a = Float(k) / 48 * 2 * .pi
             ring.append(V3(cos(a) * r, sin(a) * 0.12, sin(a) * r))
         }
-        root.addChildNode(Visuals.edgeBars((0..<48).map { (ring[$0], ring[($0 + 1) % 48]) },
-                                           thickness: 0.003, material: palette.edge))
+        addLines((0..<48).map { (ring[$0], ring[($0 + 1) % 48]) }, thickness: 0.003)
         for k in 0..<moons {
             let p = ring[k * 48 / moons]
             let s = Float.random(in: 0.045...0.075)

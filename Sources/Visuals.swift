@@ -36,13 +36,15 @@ enum Visuals {
         """
     }
 
-    static func makeGlass(deep: V3, ice: V3, baseAlpha: Float, glow: Float) -> SCNMaterial {
+    static func makeGlass(deep: V3, ice: V3, baseAlpha: Float, glow: Float,
+                          bothSides: Bool = true) -> SCNMaterial {
         let m = SCNMaterial()
         m.lightingModel = .physicallyBased
         m.diffuse.contents = PColor(red: 0.3, green: 0.75, blue: 1, alpha: 1)
         m.metalness.contents = 0.0
         m.roughness.contents = 0.02
-        m.transparencyMode = .dualLayer
+        // Two layers show the far side through the near one, at twice the drawing cost.
+        m.transparencyMode = bothSides ? .dualLayer : .singleLayer
         m.writesToDepthBuffer = false
         m.shaderModifiers = [.surface: glassShader(deep: deep, ice: ice, baseAlpha: baseAlpha, glow: glow)]
         return m
@@ -60,39 +62,56 @@ enum Visuals {
     }
 
 
-    /// Glowing bars along the given edges, merged into a single node.
-    static func edgeBars(_ edges: [(V3, V3)], thickness e: Float, material: SCNMaterial) -> SCNNode {
-        let root = SCNNode()
-        for (a, b) in edges {
-            let len = simd_distance(a, b)
+    /// Glowing bars along edges, as one geometry (one draw call however many bars there are).
+    static func barGeometry(_ bars: [(a: V3, b: V3, thickness: Float)], material: SCNMaterial) -> SCNGeometry {
+        var pos: [SCNVector3] = [], idx: [Int32] = []
+        pos.reserveCapacity(bars.count * 8)
+        idx.reserveCapacity(bars.count * 36)
+        // Corners: bit 0 = u side, bit 1 = v side, bit 2 = far end. Faces wound to point outwards.
+        let faces: [[Int32]] = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]]
+        for bar in bars {
+            let d = bar.b - bar.a, len = simd_length(d)
             guard len > 1e-4 else { continue }
-            let g = SCNBox(width: CGFloat(e), height: CGFloat(e), length: CGFloat(len + e), chamferRadius: 0)
-            g.materials = [material]
-            let n = SCNNode(geometry: g)
-            n.simdPosition = (a + b) / 2
-            n.simdOrientation = simd_quatf(from: V3(0, 0, 1), to: (b - a) / len)
-            root.addChildNode(n)
+            let w = d / len, h = bar.thickness / 2
+            let u = simd_normalize(ConvexMesh.perpendicular(w)), v = simd_cross(w, u)
+            let base = Int32(pos.count)
+            for c in 0..<8 {
+                let end = c & 4 == 0 ? bar.a - w * h : bar.b + w * h
+                pos.append(SCNVector3(end + u * (c & 1 == 0 ? -h : h) + v * (c & 2 == 0 ? -h : h)))
+            }
+            for f in faces { idx += [f[0], f[1], f[2], f[0], f[2], f[3]].map { base + $0 } }
         }
-        let flat = root.flattenedClone()
-        flat.castsShadow = false
-        return flat
+        let g = SCNGeometry(sources: [SCNGeometrySource(vertices: pos)],
+                            elements: [SCNGeometryElement(indices: idx, primitiveType: .triangles)])
+        g.materials = [material]
+        return g
     }
 
-    /// Glass does not write depth, so SceneKit leaves it out of shadow maps. This invisible twin
-    /// casts the shadow instead; it is drawn last so its depth hides nothing.
-    static func shadowCaster(for geometry: SCNGeometry) -> SCNNode {
-        let g = geometry.copy() as! SCNGeometry
-        g.materials = [shadowOnlyCaster]
-        let node = SCNNode(geometry: g)
-        node.castsShadow = true
-        node.renderingOrder = 1000
+    // MARK: Ball shadow
+
+    /// A soft dark disc laid on the floor under a ball. Far cheaper than a real shadow map.
+    static func ballShadow() -> SCNNode {
+        let plane = SCNPlane(width: 1, height: 1)
+        plane.materials = [ballShadowMaterial]
+        let node = SCNNode(geometry: plane)
+        node.eulerAngles.x = -.pi / 2
+        node.castsShadow = false
+        node.renderingOrder = -5
         return node
     }
 
-    private static let shadowOnlyCaster: SCNMaterial = {
+    private static let ballShadowMaterial: SCNMaterial = {
+        let s = 64, ctx = makeContext(s, s)
+        let fade = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [
+            CGColor(red: 0, green: 0, blue: 0, alpha: 0.75), CGColor(red: 0, green: 0, blue: 0, alpha: 0.5),
+            CGColor(red: 0, green: 0, blue: 0, alpha: 0),
+        ] as CFArray, locations: [0, 0.4, 1])!
+        let c = CGPoint(x: s / 2, y: s / 2)
+        ctx.drawRadialGradient(fade, startCenter: c, startRadius: 0, endCenter: c, endRadius: CGFloat(s / 2), options: [])
         let m = SCNMaterial()
         m.lightingModel = .constant
-        m.colorBufferWriteMask = []
+        m.diffuse.contents = ctx.makeImage()!
+        m.writesToDepthBuffer = false
         return m
     }()
 

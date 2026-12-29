@@ -139,7 +139,9 @@ final class ScorePanel: UIView {
         if gained { bump(countLabel) }
     }
 
+    /// Called every frame, but the line and its glow are only redrawn when the change is visible.
     func setProgress(_ p: Float) {
+        guard abs(CGFloat(p) - progressLine.strokeEnd) > 0.004 else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         progressLine.strokeEnd = CGFloat(p)
@@ -322,6 +324,68 @@ final class GameOverView: UIView {
             for l in [scoreCaption, score, detail] { l.alpha = 1 }
         }
         UIView.animate(withDuration: 0.4, delay: promptDelay) { self.prompt.alpha = 1 }
+    }
+
+    func hide() { isHidden = true }
+}
+
+/// Pause menu: the game stays visible, dimmed, behind three buttons.
+final class PauseView: UIView {
+    private let title = UILabel(), detail = UILabel()
+    private let resume = UIButton(type: .system), restart = UIButton(type: .system), stats = UIButton(type: .system)
+    var onResume: (() -> Void)?
+    var onRestart: (() -> Void)?
+    var onStats: (() -> Void)?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isHidden = true
+        backgroundColor = UIColor(red: 0.01, green: 0.03, blue: 0.07, alpha: 0.72)
+        title.text = "PAUSED"
+        title.font = .systemFont(ofSize: 52, weight: .black)
+        title.textColor = .white
+        detail.font = .systemFont(ofSize: 18, weight: .semibold)
+        for l in [title, detail] { l.textAlignment = .center; addSubview(l) }
+        for (b, text, action) in [(resume, "Resume", #selector(tapResume)), (restart, "Restart", #selector(tapRestart)),
+                                  (stats, "", #selector(tapStats))] {
+            b.setTitle(text, for: .normal)
+            b.titleLabel?.font = .systemFont(ofSize: 22, weight: .bold)
+            b.layer.cornerRadius = 14
+            b.addTarget(self, action: action, for: .touchUpInside)
+            addSubview(b)
+        }
+        stats.titleLabel?.font = .systemFont(ofSize: 16, weight: .semibold)
+        stats.setTitleColor(UIColor(white: 1, alpha: 0.75), for: .normal)
+        restart.setTitleColor(.white, for: .normal)
+        restart.layer.borderWidth = 1.5
+        resume.setTitleColor(UIColor(red: 0.02, green: 0.06, blue: 0.12, alpha: 1), for: .normal)
+        setStats(on: false)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    @objc private func tapResume() { onResume?() }
+    @objc private func tapRestart() { onRestart?() }
+    @objc private func tapStats() { onStats?() }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let w = bounds.width, y = bounds.midY, bw = min(260, w - 80)
+        title.frame = CGRect(x: 0, y: y - 170, width: w, height: 60)
+        detail.frame = CGRect(x: 0, y: y - 108, width: w, height: 26)
+        resume.frame = CGRect(x: (w - bw) / 2, y: y - 50, width: bw, height: 58)
+        restart.frame = CGRect(x: (w - bw) / 2, y: y + 24, width: bw, height: 58)
+        stats.frame = CGRect(x: (w - bw) / 2, y: y + 100, width: bw, height: 44)
+    }
+
+    func setStats(on: Bool) { stats.setTitle(on ? "Hide performance stats" : "Show performance stats", for: .normal) }
+
+    func show(stage: Int, stageName: String, color: UIColor) {
+        detail.text = "Stage \(stage) · \(stageName)"
+        detail.textColor = color
+        resume.backgroundColor = color
+        restart.layer.borderColor = color.cgColor
+        isHidden = false
     }
 
     func hide() { isHidden = true }

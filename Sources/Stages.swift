@@ -10,6 +10,7 @@ import simd
 final class Palette {
     let color: PColor
     let glass: SCNMaterial
+    let shardGlass: SCNMaterial
     let edge: SCNMaterial
     let shardEdge: SCNMaterial
     let gemGlass: SCNMaterial
@@ -20,6 +21,7 @@ final class Palette {
         func pc(_ v: V3) -> PColor { PColor(red: CGFloat(v.x), green: CGFloat(v.y), blue: CGFloat(v.z), alpha: 1) }
         color = pc(ice)
         glass = Visuals.makeGlass(deep: deep, ice: ice, baseAlpha: 0.32, glow: 1.5)
+        shardGlass = Visuals.makeGlass(deep: deep, ice: ice, baseAlpha: 0.42, glow: 1.5, bothSides: false)
         edge = Visuals.neon(pc(ice), intensity: 1.3)
         shardEdge = Visuals.neon(pc(ice).withAlphaComponent(0.7), intensity: 1.1)
         gemGlass = Visuals.makeGlass(deep: gem * 0.55, ice: gem, baseAlpha: 0.55, glow: 2.2)
@@ -27,7 +29,7 @@ final class Palette {
         gemColor = pc(gem)
     }
 
-    var materials: [SCNMaterial] { [glass, edge, shardEdge, gemGlass, gemEdge] }
+    var materials: [SCNMaterial] { [glass, shardGlass, edge, shardEdge, gemGlass, gemEdge] }
 }
 
 struct Stage {
@@ -65,6 +67,9 @@ struct Stage {
 
     /// Stage for an ever-increasing index: loops forever.
     static func at(_ index: Int) -> Stage { all[index % all.count] }
+
+    /// Every stage has its own music.
+    static func track(_ index: Int) -> String { "stage\(index % all.count + 1)" }
 
     /// 0 at the start of a run, rising with the score towards 10. Everything that makes the game
     /// harder follows from it.
