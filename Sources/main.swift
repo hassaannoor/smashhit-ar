@@ -2,7 +2,9 @@
 // Crystal obstacles float toward you in your room. Tap to throw metal balls and shatter them.
 // Balls bounce off your real floor. Gems give +3 balls; every 8 smashes in a row raises the
 // multiplier (more balls per throw). Let glass reach you and you lose 10 balls. The run moves
-// continuously through stages, each with its own colours and obstacles (see Stages.swift).
+// continuously through stages, each with its own colours and obstacles (see Stages.swift), and
+// gets harder as the score grows. Everything stays within 90 degrees of where the player faced at
+// the start (see PlayArc.swift).
 
 import UIKit
 import ARKit
@@ -37,6 +39,10 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
     let cracks = CrackOverlay()
     let blindSpots = BlindSpotView()
     var spawnCount = 0
+    var spawnBag: [Obstacle.Kind] = []
+    /// Set when a run starts.
+    var playArc: PlayArc?
+    var difficulty: Float { Stage.difficulty(score: score) }
     var gameOverAt: CFTimeInterval = 0
     let restartDelay = 2.0      // so frantic last taps don't skip the game-over screen
     let stageGlow = EdgeGlow(borderWidth: 0)
@@ -83,6 +89,8 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
     let haptic = UIImpactFeedbackGenerator(style: .medium)
     let heavyHaptic = UIImpactFeedbackGenerator(style: .heavy)
     let lightHaptic = UIImpactFeedbackGenerator(style: .light)
+    let softHaptic = UIImpactFeedbackGenerator(style: .soft)
+    var lastTapHaptic: CFTimeInterval = 0
 
     override var prefersStatusBarHidden: Bool { true }
     override var prefersHomeIndicatorAutoHidden: Bool { true }
@@ -318,8 +326,8 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
     func showTitle() {
         guard gameOverView.isHidden else { return }
         message.text = floorHeights.isEmpty
-            ? "SMASH AR\n\nPoint at the floor until\nthe glowing grid appears.\n\nTap to start"
-            : "SMASH AR\n\nFloor found.\n\nTap to start"
+            ? "SMASH AR\n\nPoint at the floor until\nthe glowing grid appears.\n\nThen face where you want\nto play and tap to start"
+            : "SMASH AR\n\nFloor found.\n\nFace where you want to play\nand tap to start"
     }
 
     // MARK: Plane tracking (ARSCNViewDelegate, render thread)
@@ -461,6 +469,8 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
     // MARK: Game flow
 
     func startGame() {
+        guard let pov = sceneView.pointOfView else { return }
+        playArc = PlayArc(cameraForward: pov.simdWorldFront, cameraUp: pov.simdWorldUp)
         clearAll()
         if floorHeights.isEmpty, let cam = cameraTransform {
             estimatedFloorY = cam.columns.3.y - 1.4
@@ -489,6 +499,7 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
     func enterStage(_ index: Int) {
         stageIndex = index
         stageTime = 0
+        spawnBag = []
         spawnTimer = index == 0 ? 0.8 : 2.2      // a breath between stages
         applyStageColors(duration: 1.8)
         updateHUD()
@@ -632,48 +643,53 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
     var cameraTransform: simd_float4x4? { sceneView.session.currentFrame?.camera.transform }
 
     func spawnObstacle() {
-        guard let cam = cameraTransform else { return }
+        guard let cam = cameraTransform, let arc = playArc, let pov = sceneView.pointOfView else { return }
         let camPos = V3(cam.columns.3.x, cam.columns.3.y, cam.columns.3.z)
-        var forward = -V3(cam.columns.2.x, cam.columns.2.y, cam.columns.2.z)
-        forward.y = 0
-        if simd_length(forward) < 0.01 { forward = V3(0, 0, -1) }
-        forward = simd_normalize(forward)
 
-        // Some obstacles start out of sight, to either side or slightly behind. BlindSpotView warns of them.
+        // Some obstacles start out of sight, to the left or right but always inside the play arc.
+        // BlindSpotView warns of them.
         let hidden = obstacles.filter { $0.warningSide != nil }.count
         spawnCount += 1
-        let blind = spawnCount > 2 && hidden < Stage.maxBlind(index: stageIndex)
-            && Float.random(in: 0...1) < Stage.blindChance(index: stageIndex)
-        if blind {
-            let turn = Float.random(in: Stage.blindAngle(index: stageIndex)) * (Bool.random() ? 1 : -1)
-            forward = simd_quatf(angle: turn, axis: V3(0, 1, 0)).act(forward)
-            spawnTimer += 0.6                    // time to turn round
-        }
-        let right = simd_normalize(simd_cross(forward, V3(0, 1, 0)))
+        let blind = spawnCount > 2 && hidden < Stage.maxBlind(difficulty)
+            && Float.random(in: 0...1) < Stage.blindChance(difficulty)
+        if blind { spawnTimer += 0.6 }           // time to turn
+        let angle = arc.spawnAngle(cameraForward: pov.simdWorldFront,
+                                   offset: blind ? Float.random(in: Stage.blindOffset(difficulty)) : nil)
+        let dir = arc.direction(at: angle)
 
-        let progress = min(stageTime / Stage.duration, 1)
-        let o = stage.makeObstacle()
-        let lateral = Float.random(in: -0.8...0.8), vertical = Float.random(in: -0.4...0.35)
-        var pos: V3 = camPos + forward * spawnDistance
-        pos += right * lateral + V3(0, vertical, 0)
+        let o = nextObstacle(arc)
+        var pos: V3 = camPos + dir * spawnDistance + arc.up * Float.random(in: -0.4...0.35)
         if let fy = floorY { pos.y = max(pos.y, fy + o.radius + 0.12) }
-        // Aim at where the player is standing now, with a little scatter so some can be dodged.
-        var target: V3 = camPos + right * Float.random(in: -0.3...0.3)
-        target.y = max(target.y, pos.y - 0.3)
+        // Aim at where the player is now, with a little scatter so some can be dodged. The scatter
+        // never points backwards, so nothing drifts behind them.
+        var aside = simd_cross(dir, arc.up) * Float.random(in: -0.3...0.3)
+        if simd_dot(aside, arc.forward) < 0 { aside = -aside }
+        var target: V3 = camPos + aside
+        if !arc.tilted { target.y = max(target.y, pos.y - 0.3) }
         if o.standsOnFloor {
             pos.y = floorY ?? camPos.y - 1.4
             target.y = pos.y
         }
-        let speed = Stage.speed(index: stageIndex, progress: progress)
-        o.velocity = simd_normalize(target - pos) * speed
+        o.velocity = simd_normalize(target - pos) * Stage.speed(difficulty)
 
-        pos.y += o.pivotHeight
-        o.root.simdWorldPosition = pos
-        o.root.simdLook(at: V3(camPos.x, pos.y, camPos.z))
+        o.root.simdWorldPosition = pos + V3(0, o.pivotHeight, 0)
+        // Local -Z faces the player.
+        o.root.simdWorldOrientation = simd_quatf(simd_float3x3(columns: (simd_cross(arc.up, dir), arc.up, dir)))
         o.root.opacity = 0
         o.root.runAction(.fadeIn(duration: 0.5))
         sceneView.scene.rootNode.addChildNode(o.root)
         obstacles.append(o)
+    }
+
+    func nextObstacle(_ arc: PlayArc) -> Obstacle {
+        if spawnBag.isEmpty { spawnBag = stage.shuffledBag() }
+        var kind = spawnBag.removeLast()
+        // Lying down, the arc runs overhead: nothing can stand on the floor or hang from above there.
+        if arc.tilted {
+            if kind == .pillars { kind = .cluster }
+            if kind == .pendulum { kind = .rotor }
+        }
+        return Obstacle.make(kind, stage.palette)
     }
 
     // MARK: Game loop
@@ -719,7 +735,7 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
 
         spawnTimer -= dt
         if spawnTimer <= 0 {
-            spawnTimer = Stage.interval(index: stageIndex, progress: min(stageTime / Stage.duration, 1))
+            spawnTimer = Stage.interval(difficulty)
             spawnObstacle()
         }
 
@@ -757,8 +773,10 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
             }
         }
 
-        let maxTravel = spawnDistance + 2.0
-        for o in obstacles where o.traveled > maxTravel && !o.broken {
+        // Gone once it has passed the player, so nothing lingers behind them.
+        for o in obstacles where !o.broken {
+            let past = simd_dot(o.center - camPos, simd_normalize(o.velocity))
+            guard past > 0.25 || o.traveled > spawnDistance + 2 else { continue }
             o.broken = true
             o.root.runAction(.sequence([.fadeOut(duration: 0.3), .removeFromParentNode()]))
         }
@@ -876,9 +894,12 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
             node.castsShadow = false
             node.simdWorldOrientation = partRotation
             node.simdWorldPosition = part.simdConvertPosition(c, to: nil)
-            node.addChildNode(SCNNode(geometry: local.edgeLines(edge)))
+            let outline = SCNNode(geometry: local.edgeLines(edge))
+            outline.castsShadow = false
+            node.addChildNode(outline)
 
             let size = local.extent
+            if size > 0.05 { node.addChildNode(Visuals.shadowCaster(for: geo)) }   // slivers would not show
             let body = SCNPhysicsBody(type: .dynamic, shape: SCNPhysicsShape(geometry: geo, options: [
                 .type: SCNPhysicsShape.ShapeType.convexHull,
                 .collisionMargin: 0.002,
@@ -961,6 +982,7 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
             guard impulse > 0.06 else { return }
             lastContactSound[id] = now
             sound.play("bounce", at: p, volume: min(1, 0.15 + impulse / 1.6), pitch: 1, reverb: 0.2)
+            tapHaptic(min(1, 0.25 + impulse / 2), at: p, now: now)
         } else if category == Category.shard {
             guard impulse > 0.004 else { return }
             if now - tinkWindowStart > 0.1 { tinkWindowStart = now; tinksInWindow = 0 }
@@ -970,10 +992,22 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
             let pitch = simd_clamp(1.35 - size * 1.6, 0.7, 1.45)   // small shards ring higher
             sound.play("tink", at: p, volume: min(1, 0.1 + impulse / 0.2) * 0.75, pitch: pitch,
                        reverb: 0.2, essential: false)
+            tapHaptic(min(0.5, 0.12 + impulse / 0.4), at: p, now: now)
         }
         if lastContactSound.count > 400 {
             lastContactSound = lastContactSound.filter { now - $0.value < 1 }
         }
+    }
+
+    /// A soft tap in time with a bounce or clink, fainter further away. Spaced out so a shower of
+    /// shards feels like a patter rather than a buzz.
+    func tapHaptic(_ strength: Float, at p: V3, now: CFTimeInterval) {
+        guard now - lastTapHaptic > 0.09, let cam = cameraTransform else { return }
+        let d = simd_distance(p, V3(cam.columns.3.x, cam.columns.3.y, cam.columns.3.z))
+        let felt = strength / max(1, d * 0.5)
+        guard felt > 0.08 else { return }
+        lastTapHaptic = now
+        softHaptic.impactOccurred(intensity: CGFloat(felt))
     }
 
     /// Cracks the screen on the side the glass came in from, harder for bigger and faster pieces.

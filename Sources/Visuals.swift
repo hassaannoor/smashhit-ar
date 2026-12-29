@@ -78,6 +78,24 @@ enum Visuals {
         return flat
     }
 
+    /// Glass does not write depth, so SceneKit leaves it out of shadow maps. This invisible twin
+    /// casts the shadow instead; it is drawn last so its depth hides nothing.
+    static func shadowCaster(for geometry: SCNGeometry) -> SCNNode {
+        let g = geometry.copy() as! SCNGeometry
+        g.materials = [shadowOnlyCaster]
+        let node = SCNNode(geometry: g)
+        node.castsShadow = true
+        node.renderingOrder = 1000
+        return node
+    }
+
+    private static let shadowOnlyCaster: SCNMaterial = {
+        let m = SCNMaterial()
+        m.lightingModel = .constant
+        m.colorBufferWriteMask = []
+        return m
+    }()
+
     // MARK: Metal ball
 
     static let chrome: SCNMaterial = {

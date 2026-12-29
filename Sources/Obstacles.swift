@@ -215,11 +215,37 @@ final class Obstacle {
         radius = r + w / 2
     }
 
+    /// A gem-cut glass pane with a star etched into it: hexagon, octagon, shield or pointed arch.
     private func buildPane() {
-        let w = Float.random(in: 0.35...0.8), h = Float.random(in: 0.3...0.7), d = Float.random(in: 0.05...0.14)
-        let roll = simd_quatf(angle: .random(in: -0.35...0.35), axis: V3(0, 0, 1))
-        addPart(.box(V3(w, h, d)), transform: simd_float4x4(roll))
-        radius = max(w, h) / 2
+        func ring(_ n: Int, _ w: Float, _ h: Float) -> [SIMD2<Float>] {
+            (0..<n).map { i in
+                let a = (Float(i) + 0.5) / Float(n) * 2 * .pi
+                return SIMD2(cos(a) * w, sin(a) * h)
+            }
+        }
+        let s = Float.random(in: 0.9...1.2)
+        let shapes: [[SIMD2<Float>]] = [
+            ring(6, 0.34, 0.34),
+            ring(8, 0.27, 0.38),
+            [SIMD2(0, -0.4), SIMD2(0.24, -0.14), SIMD2(0.28, 0.24), SIMD2(0, 0.32), SIMD2(-0.28, 0.24), SIMD2(-0.24, -0.14)],
+            [SIMD2(-0.24, -0.34), SIMD2(0.24, -0.34), SIMD2(0.24, 0.08), SIMD2(0.14, 0.27), SIMD2(0, 0.38), SIMD2(-0.14, 0.27), SIMD2(-0.24, 0.08)],
+        ]
+        let outline = shapes.randomElement()!.map { $0 * s }
+        let depth = Float.random(in: 0.07...0.11), n = outline.count
+        let tilt = Obstacle.roll(.random(in: -0.25...0.25))
+        let part = addPart(.plate(outline, depth: depth, bevel: 0.82), transform: simd_float4x4(tilt), edge: 0.007, hitShrink: 0.92)
+        // The etching: a star inside the rim, joined to its corners.
+        var lines: [(V3, V3)] = []
+        for i in 0..<n {
+            let a = outline[i], b = outline[(i + 1) % n], z = -depth / 2
+            let corner = V3(a.x * 0.82, a.y * 0.82, z), next = V3(b.x * 0.82, b.y * 0.82, z)
+            let m = (a + b) / 2 * 0.36
+            lines += [(corner, V3(m.x, m.y, z)), (V3(m.x, m.y, z), next)]
+        }
+        part.node.addChildNode(Visuals.edgeBars(lines, thickness: 0.004, material: palette.edge))
+        spinAxis = V3(0, 0, 1)
+        spinRate = .random(in: 0.15...0.35) * (Bool.random() ? 1 : -1)
+        radius = 0.4 * s
     }
 
     private func buildDiamond() {

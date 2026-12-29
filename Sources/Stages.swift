@@ -1,6 +1,6 @@
 // Stages: one continuous run through a series of places in space. Each stage has its own palette
 // (glass, neon, floor, screen tint) and its own mix of obstacles. After the last one the
-// journey loops, faster each time.
+// journey loops. Difficulty is separate: it rises with the score.
 
 import SceneKit
 import simd
@@ -33,8 +33,8 @@ final class Palette {
 struct Stage {
     let name: String
     let palette: Palette
-    /// Obstacle kinds and their relative weights. Gems are mixed in separately.
-    let mix: [(Obstacle.Kind, Float)]
+    /// Obstacle kinds and how many of each go into the stage's shuffled bag. Gems are added separately.
+    let mix: [(Obstacle.Kind, Int)]
 
     static let duration: Float = 40          // seconds
     static let clearBonus = 5                // balls
@@ -44,7 +44,8 @@ struct Stage {
     static let all: [Stage] = [
         Stage(name: "LOW ORBIT",
               palette: Palette(deep: V3(0.02, 0.28, 0.85), ice: V3(0.5, 0.93, 1.0), gem: violet),
-              mix: [(.satellite, 2), (.star, 2), (.snowflake, 2), (.gyro, 2), (.diamond, 1)]),
+              mix: [(.pane, 1), (.diamond, 1), (.cluster, 1), (.tunnel, 1),
+                    (.satellite, 1), (.star, 1), (.snowflake, 1), (.gyro, 1)]),
         Stage(name: "SAKURA NEBULA",
               palette: Palette(deep: V3(0.75, 0.05, 0.38), ice: V3(1.0, 0.62, 0.82), gem: mint),
               mix: [(.cluster, 2), (.rotor, 2), (.diamond, 1)]),
@@ -65,23 +66,25 @@ struct Stage {
     /// Stage for an ever-increasing index: loops forever.
     static func at(_ index: Int) -> Stage { all[index % all.count] }
 
-    /// Approach speed in m/s and seconds between spawns, by stage index and progress through it (0–1).
-    static func speed(index: Int, progress: Float) -> Float { min(0.38 + (Float(index) + progress) * 0.07, 1.05) }
-    static func interval(index: Int, progress: Float) -> Float { max(1.0, 2.0 - (Float(index) + progress) * 0.12) }
+    /// 0 at the start of a run, rising with the score towards 10. Everything that makes the game
+    /// harder follows from it.
+    static func difficulty(score: Int) -> Float { 10 * (1 - exp(-Float(score) / 500)) }
 
-    /// Chance that an obstacle comes from outside the player's view, how far round it may start
-    /// (radians from straight ahead), and how many may be out there at once.
-    static func blindChance(index: Int) -> Float { min(0.35 + Float(index) * 0.05, 0.6) }
-    static func blindAngle(index: Int) -> ClosedRange<Float> { 0.75...min(1.2 + Float(index) * 0.2, 2.2) }
-    static func maxBlind(index: Int) -> Int { index == 0 ? 1 : 2 }
+    /// Approach speed in m/s and seconds between spawns.
+    static func speed(_ difficulty: Float) -> Float { 0.38 + difficulty * 0.067 }
+    static func interval(_ difficulty: Float) -> Float { 2.0 - difficulty * 0.1 }
 
-    func makeObstacle() -> Obstacle {
-        if Float.random(in: 0...1) < 0.2 { return Obstacle.make(.bonus, palette) }
-        var r = Float.random(in: 0..<mix.reduce(0) { $0 + $1.1 })
-        for (kind, weight) in mix {
-            if r < weight { return Obstacle.make(kind, palette) }
-            r -= weight
-        }
-        return Obstacle.make(mix[0].0, palette)
+    /// Chance that an obstacle starts outside the player's view, how far from their gaze
+    /// (radians), and how many may be out there at once. PlayArc keeps all of them in front.
+    static func blindChance(_ difficulty: Float) -> Float { 0.3 + difficulty * 0.03 }
+    static func blindOffset(_ difficulty: Float) -> ClosedRange<Float> { 0.75...(1.1 + difficulty * 0.025) }
+    static func maxBlind(_ difficulty: Float) -> Int { difficulty < 1 ? 1 : 2 }
+
+    /// Every kind in the stage plus some gems, in random order. Drawing from a bag rather than
+    /// rolling dice guarantees each kind turns up before any repeats.
+    func shuffledBag() -> [Obstacle.Kind] {
+        var bag = mix.flatMap { Array(repeating: $0.0, count: $0.1) }
+        bag += Array(repeating: .bonus, count: max(1, bag.count / 4))
+        return bag.shuffled()
     }
 }
