@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Composes SmashAR's original soundtrack into Music/*.flac.
 
-One 16-bar loop (112 BPM, D hirajoshi: D E F A Bb) rendered as layers of identical length, which
-the game plays in sync and fades against each other:
+Futuristic space electronica: one 16-bar loop (120 BPM, F minor) rendered as layers of identical
+length, which the game plays in sync and fades against each other:
 
-    pad      slow, wide space pads and distant bells        (always)
-    koto_a   plucked-string melody                          (odd stages)
-    koto_b   busier answer to it                            (even stages)
-    drive    chiptune arpeggio, bass and drums              (while playing)
-    danger   low drone, taiko heartbeat, clashing alarm     (running out of balls)
+    pad      vast, slowly opening supersaw pads and sub              (always)
+    lead_a   gliding, weightless lead                                (odd stages)
+    lead_b   glassy FM sequence with a high answer                   (even stages)
+    drive    kick, rolling bass, pumping chords, 16th-note sequencer (while playing)
+    danger   detuned drone, heartbeat, ticking pulse, siren          (running out of balls)
 
 Tails wrap round to the start, so every layer loops without a seam. Needs numpy and ffmpeg.
 
@@ -17,29 +17,31 @@ Tails wrap round to the start, so every layer loops without a seam. Needs numpy 
 import math
 import os
 import subprocess
+from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
-SR = 32000
-STEP = 4286                     # samples per 16th note -> 112 BPM
+SR = 44100
+STEP = 5512                     # samples per 16th note -> 120 BPM
 BARS = 16
-N = STEP * 16 * BARS
+BAR = STEP * 16
+N = BAR * BARS
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "Music")
-rng = np.random.default_rng(7)
+rng = np.random.default_rng(1)
 
-NOTE = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 10}  # "B" is B flat throughout
+NAMES = {"C": 0, "Db": 1, "D": 2, "Eb": 3, "E": 4, "F": 5, "Gb": 6, "G": 7, "Ab": 8, "A": 9, "Bb": 10, "B": 11}
 
 
-def hz(name):
-    return 440 * 2 ** ((NOTE[name[0]] + 12 * (int(name[1]) + 1) - 69) / 12)
+def hz(n):
+    return 440 * 2 ** ((NAMES[n[:-1]] + 12 * (int(n[-1]) + 1) - 69) / 12)
 
 
 def t(sec):
     return np.arange(int(sec * SR)) / SR
 
 
-def fft_filter(x, lo=None, hi=None, order=4):
-    """Zero-phase, circular filter: safe on a whole loop because it wraps like the loop does."""
+def filt(x, lo=None, hi=None, order=3):
+    """Zero-phase circular filter; safe on a whole loop because it wraps like the loop does."""
     f = np.fft.rfftfreq(len(x), 1 / SR)
     g = np.ones_like(f)
     if hi:
@@ -49,230 +51,314 @@ def fft_filter(x, lo=None, hi=None, order=4):
     return np.fft.irfft(np.fft.rfft(x) * g, len(x))
 
 
+def saw(f, n, phase=0.0):
+    """Band-limited (PolyBLEP) sawtooth. f may be a number or a per-sample array."""
+    dt = np.broadcast_to(np.asarray(f, float) / SR, (n,))
+    p = (phase + np.cumsum(dt)) % 1.0
+    y = 2 * p - 1
+    a = p < dt
+    u = p[a] / dt[a]
+    y[a] -= u + u - u * u - 1
+    b = p > 1 - dt
+    u = (p[b] - 1) / dt[b]
+    y[b] -= u * u + u + u + 1
+    return y
+
+
+def supersaw(f, n, spread=0.14, voices=7):
+    """Returns (left, right): detuned saws fanned across the stereo field."""
+    l, r = np.zeros(n), np.zeros(n)
+    for v in range(voices):
+        k = 2 * v / (voices - 1) - 1
+        s = saw(f * 2 ** (k * spread / 12), n, rng.uniform())
+        a = (k * 0.9 + 1) * math.pi / 4
+        l += s * math.cos(a)
+        r += s * math.sin(a)
+    return l / math.sqrt(voices), r / math.sqrt(voices)
+
+
+def pluck(f, sec, decay, close):
+    """Filtered-saw pluck: each harmonic fades faster than the one below, like a closing filter."""
+    tt = t(sec)
+    out = np.zeros_like(tt)
+    for k in range(1, int(min(40, 15000 / f)) + 1):
+        out += np.sin(2 * math.pi * f * k * tt) / k * np.exp(-tt * k * close)
+    return out * np.exp(-tt / decay) * np.minimum(1, (sec - tt) / 0.01) * np.minimum(1, tt / 0.001)
+
+
 class Track:
     def __init__(self):
         self.x = np.zeros((2, N))
 
     def add(self, sig, step, gain=1.0, pan=0.0):
-        """pan -1..1; anything past the end wraps to the start."""
-        i = (int(step * STEP) + np.arange(len(sig))) % N
         a = (pan + 1) * math.pi / 4
-        np.add.at(self.x[0], i, sig * gain * math.cos(a))
-        np.add.at(self.x[1], i, sig * gain * math.sin(a))
+        self.add2(sig * math.cos(a), sig * math.sin(a), step, gain)
 
-    def echo(self, steps, feedback, wet, repeats=5):
-        """Ping-pong delay, wrapped."""
-        dry, src = self.x.copy(), self.x
+    def add2(self, l, r, step, gain=1.0):
+        i = (int(step * STEP) + np.arange(len(l))) % N
+        np.add.at(self.x[0], i, l * gain)
+        np.add.at(self.x[1], i, r * gain)
+
+    def filter(self, lo=None, hi=None, order=3):
+        self.x = np.stack([filt(c, lo, hi, order) for c in self.x])
+
+    def echo(self, steps, feedback, wet, repeats=7):
+        """Ping-pong delay that darkens as it repeats."""
+        out, src = self.x.copy(), self.x
         for k in range(1, repeats + 1):
-            src = src[::-1]
-            dry = dry + wet * feedback ** (k - 1) * np.roll(src, int(steps * STEP * k), axis=1)
-        self.x = dry
+            src = np.stack([filt(c, 200, 6500 * 0.85 ** k, 1) for c in np.roll(src[::-1], int(steps * STEP), axis=1)])
+            out += wet * feedback ** (k - 1) * src
+        self.x = out
 
-    def reverb(self, seconds, wet, lo=250, hi=5000):
-        n = int(seconds * SR)
+    def reverb(self, seconds, wet, lo=300, hi=8000, predelay=0.025):
+        n, d = int(seconds * SR), int(predelay * SR)
+        dry = self.x.copy()
         for ch in range(2):
             ir = np.zeros(N)
-            ir[:n] = rng.standard_normal(n) * np.exp(-np.arange(n) / SR / (seconds / 5))
+            tt = np.arange(n) / SR
+            ir[d:d + n] = rng.standard_normal(n) * np.exp(-tt * 6.9 / seconds) * np.minimum(1, tt / 0.02)
+            ir = filt(ir, lo, hi, 1)
             ir /= np.sqrt(np.sum(ir ** 2))
-            y = np.fft.irfft(np.fft.rfft(self.x[ch]) * np.fft.rfft(ir), N)
-            self.x[ch] = self.x[ch] + wet * fft_filter(y, lo, hi, 2)
+            y = np.fft.irfft(np.fft.rfft(dry[ch] * 0.75 + dry[1 - ch] * 0.25) * np.fft.rfft(ir), N)
+            self.x[ch] += wet * y
 
-    def write(self, name, rms_db, ceiling=0.8):
+    def pump(self, depth, release=0.16):
+        """Sidechain: duck on every beat and swell back, the signature 'breathing' of the genre."""
+        ph = (np.arange(N) % (STEP * 4)) / SR
+        g = 1 - depth * np.exp(-(ph / release) ** 2)
+        self.x *= g
+
+    def write(self, name, rms_db, ceiling=0.85):
         x = self.x - self.x.mean(axis=1, keepdims=True)
+        # Everything below 120 Hz in mono keeps the low end solid.
+        low = np.stack([filt(c, None, 120, 2) for c in x])
+        x = x - low + low.mean(axis=0)
         x *= 10 ** (rms_db / 20) / np.sqrt(np.mean(x ** 2))
-        x = np.where(np.abs(x) > ceiling * 0.7, np.sign(x) * ceiling * (0.7 + 0.3 * np.tanh((np.abs(x) / ceiling - 0.7) / 0.3)), x)
+        k = 0.65 * ceiling
+        x = np.where(np.abs(x) > k, np.sign(x) * (k + (ceiling - k) * np.tanh((np.abs(x) - k) / (ceiling - k))), x)
         os.makedirs(OUT, exist_ok=True)
-        pcm = (x.T * 32767).astype("<i2").tobytes()
-        path = os.path.join(OUT, f"music_{name}.flac")
-        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "s16le", "-ar", str(SR), "-ac", "2",
-                        "-i", "-", "-compression_level", "12", path], input=pcm, check=True)
-        print(f"  music_{name}.flac  {N / SR:.2f}s  peak {np.abs(x).max():.2f}")
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "s16le", "-ar", str(SR), "-ac", "2", "-i", "-",
+                        "-compression_level", "12", os.path.join(OUT, f"music_{name}.flac")],
+                       input=(x.T * 32767).astype("<i2").tobytes(), check=True)
+        return f"  music_{name}.flac  {N / SR:.2f}s  peak {np.abs(x).max():.2f}"
 
 
-# ---------- Instruments ----------
+# ---------- Harmony: two bars per chord ----------
 
-def koto(f, sec=2.2, bright=0.55, bend=0.0):
-    """Karplus-Strong plucked string with a pick-position comb and an optional press-bend."""
-    p = max(2, int(round(SR / f - 0.5)))
-    n = int(sec * SR * 1.1) + p
-    burst = rng.uniform(-1, 1, p)
-    burst = bright * burst + (1 - bright) * (burst + np.roll(burst, 1) + np.roll(burst, 2)) / 3
-    burst -= np.roll(burst, max(1, p // 7))
-    burst -= burst.mean()
-    y = np.zeros(n)
-    y[:p] = burst
-    loss = 0.5 ** (1 / (f * 0.55))       # half-life of about half a second
-    for i in range(p, n, p):
-        e = min(n, i + p)
-        prev = y[i - p:i]
-        y[i:e] = (loss * 0.5 * (prev + np.concatenate(([y[i - p - 1] if i > p else prev[-1]], prev[:-1]))))[:e - i]
+CHORDS = [
+    ("F1", ["F3", "C4", "Eb4", "G4", "Ab4"]),     # Fm9
+    ("Db1", ["Db3", "Ab3", "C4", "Eb4", "F4"]),   # Dbmaj9
+    ("Ab1", ["Ab2", "Eb3", "Bb3", "C4", "G4"]),   # Abmaj9
+    ("Eb1", ["Eb3", "Bb3", "F4", "G4", "Bb4"]),   # Eb add9
+    ("F1", ["F3", "C4", "Eb4", "G4", "Ab4"]),
+    ("Db1", ["Db3", "Ab3", "C4", "Eb4", "F4"]),
+    ("Bb1", ["Bb2", "F3", "Ab3", "C4", "Db4"]),   # Bbm9
+    ("C2", ["C3", "G3", "Bb3", "F4", "G4"]),      # C7sus4, pulling back to F minor
+]
+
+
+# ---------- Layers ----------
+
+def pad():
+    dark, bright, sub = Track(), Track(), Track()
+    for i, (root, notes) in enumerate(CHORDS):
+        n = BAR * 2 + int(1.6 * SR)
+        tt = np.arange(n) / SR
+        env = np.minimum(1, tt / 0.9) ** 1.5 * np.minimum(1, (n / SR - tt) / 1.6)
+        for nm in notes:
+            l, r = supersaw(hz(nm), n)
+            dark.add2(l * env, r * env, i * 32, 0.2)
+            bright.add2(l * env, r * env, i * 32, 0.2)
+        sub.add(np.sin(2 * math.pi * hz(root) * 2 * tt) * env, i * 32, 0.5)
+    dark.filter(110, 700)
+    bright.filter(400, 5200, 2)
+    # The filter breathes open and shut across the loop.
+    lfo = 0.5 - 0.5 * np.cos(2 * math.pi * np.arange(N) / N * 2)
+    tr = Track()
+    tr.x = dark.x + bright.x * (0.10 + 0.5 * lfo)
+    # Slow solar wind.
+    for ch in range(2):
+        wind = filt(rng.standard_normal(N), 900, 4500, 1)
+        sweep = 0.5 - 0.5 * np.cos(2 * math.pi * (np.arange(N) / N * 4 + 0.25 * ch))
+        tr.x[ch] += 0.035 * wind * sweep
+    tr.reverb(6, 0.8)
+    tr.x += sub.x * 0.6
+    tr.write("pad", -21)
+    return "pad"
+
+
+def lead_a():
+    """One long, gliding voice. (start step, length in steps, note)"""
+    tune = [(0, 12, "C5"), (12, 4, "Eb5"), (16, 14, "G5"), (32, 12, "F5"), (44, 4, "Eb5"), (48, 14, "C5"),
+            (64, 12, "Eb5"), (76, 4, "G5"), (80, 14, "Bb5"), (96, 10, "G5"), (106, 6, "F5"), (112, 14, "Bb4"),
+            (128, 12, "C5"), (140, 4, "Eb5"), (144, 14, "G5"), (160, 12, "Ab5"), (172, 4, "G5"), (176, 14, "F5"),
+            (192, 12, "Db5"), (204, 4, "F5"), (208, 14, "C6"), (224, 12, "Bb5"), (236, 4, "G5"), (240, 14, "F5")]
+    pitch, amp = np.zeros(N), np.zeros(N)
+    pitch[:] = math.log2(hz("F5"))
+    for k, (s, d, nm) in enumerate(tune):
+        end = tune[k + 1][0] if k + 1 < len(tune) else 256
+        pitch[s * STEP:end * STEP] = math.log2(hz(nm))
+        amp[s * STEP:(s + d) * STEP] = 1
+    glide = np.exp(-np.arange(N) / (0.035 * SR))
+    glide /= glide.sum()
+    pitch = np.fft.irfft(np.fft.rfft(pitch) * np.fft.rfft(glide), N)
+    k = np.hanning(int(0.12 * SR))
+    ker = np.zeros(N); ker[:len(k)] = k / k.sum()
+    amp = np.fft.irfft(np.fft.rfft(amp) * np.fft.rfft(ker), N)
+    tt = np.arange(N) / SR
+    f = 2 ** (pitch + 0.10 / 12 * np.sin(2 * math.pi * 5.0 * tt))
+    tr = Track()
+    for det, pan in ((-0.07, -0.6), (0.07, 0.6), (0.0, 0.0)):
+        tr.x += np.stack([math.cos((pan + 1) * math.pi / 4) * np.ones(N), math.sin((pan + 1) * math.pi / 4) * np.ones(N)]) \
+            * saw(f * 2 ** (det / 12), N) * amp * 0.3
+    tr.filter(250, 4800, 2)
+    tr.x += 0.35 * np.sin(2 * math.pi * np.cumsum(f) / SR) * amp
+    tr.echo(3, 0.55, 0.4)
+    tr.reverb(5, 0.75)
+    tr.write("lead_a", -22)
+    return "lead_a"
+
+
+def fm(f, sec, ratio, index, decay):
     tt = t(sec)
-    ratio = f / (SR / (p + 0.5))         # correct the integer-period tuning error
-    r = ratio * 2 ** (bend * np.exp(-tt / 0.09) / 12)
-    out = np.interp(np.cumsum(r), np.arange(n), y)
-    knock = np.exp(-tt / 0.006) * np.sin(2 * math.pi * 320 * tt) * 0.25
-    fade = np.minimum(1, (sec - tt) / 0.1)
-    return (out / (np.abs(out).max() + 1e-9) + knock) * fade
+    m = np.sin(2 * math.pi * f * ratio * tt) * index * np.exp(-tt / (decay * 0.35))
+    return np.sin(2 * math.pi * f * tt + m) * np.exp(-tt / decay) * np.minimum(1, tt / 0.002) * np.minimum(1, (sec - tt) / 0.02)
 
 
-def pulse(f, sec, duty=0.25):
-    """Chip pulse wave, band-limited by summing harmonics."""
-    tt = t(sec)
-    out = np.zeros_like(tt)
-    for k in range(1, int(min(24, SR * 0.45 / f)) + 1):
-        out += 2 / (k * math.pi) * math.sin(math.pi * k * duty) * np.cos(2 * math.pi * k * f * tt)
-    return out
-
-
-def saw(f, sec, harmonics=30, phase=0.0):
-    tt = t(sec)
-    out = np.zeros_like(tt)
-    for k in range(1, int(min(harmonics, SR * 0.45 / f)) + 1):
-        out += np.sin(2 * math.pi * k * f * tt + phase * k) / k
-    return out
+def lead_b():
+    """Glassy syncopated FM sequence that follows the chords, with sparse high replies."""
+    tr = Track()
+    rhythm = [(0, 3), (3, 1), (6, 4), (8, 2), (11, 3), (14, 1), (16, 4), (19, 2), (22, 3), (24, 1), (27, 4), (30, 2)]
+    for i, (_, notes) in enumerate(CHORDS):
+        for s, d in rhythm:
+            f = hz(notes[d]) * 2
+            accent = 1.0 if s % 8 == 0 else 0.7
+            tr.add(fm(f, 0.9, 2.0, 1.6 * accent, 0.28), i * 32 + s, 0.5 * accent, 0.55 * math.sin(s * 1.3 + i))
+        for s, d in ((4, 4), (20, 3)):
+            tr.add(fm(hz(notes[d]) * 4, 1.6, 3.5, 0.9, 0.6), i * 32 + s, 0.16, 0.7 if s == 4 else -0.7)
+    tr.echo(3, 0.5, 0.45)
+    tr.reverb(4, 0.5)
+    tr.write("lead_b", -22)
+    return "lead_b"
 
 
 def kick():
-    tt = t(0.35)
-    return np.sin(2 * math.pi * (48 * tt + 110 * 0.035 * (1 - np.exp(-tt / 0.035)))) * np.exp(-tt / 0.11)
+    tt = t(0.42)
+    body = np.sin(2 * math.pi * (46 * tt + 170 * 0.022 * (1 - np.exp(-tt / 0.022)))) * np.exp(-(tt / 0.2) ** 1.5)
+    click = filt(rng.standard_normal(len(tt)), 2500) * np.exp(-tt / 0.003) * 0.25
+    return np.tanh(1.8 * (body + click)) * np.minimum(1, (0.42 - tt) / 0.02)
 
 
-def taiko(f=62, sec=0.9):
+def noise(tau, lo, sec, hi=None):
     tt = t(sec)
-    s = np.sin(2 * math.pi * (f * tt + 50 * 0.05 * (1 - np.exp(-tt / 0.05)))) * np.exp(-tt / 0.22)
-    s += 0.4 * np.sin(2 * math.pi * f * 1.59 * tt) * np.exp(-tt / 0.12)
-    return s + 0.25 * rng.standard_normal(len(tt)) * np.exp(-tt / 0.008)
-
-
-def noise_hit(tau, lo, sec=0.3):
-    tt = t(sec)
-    return fft_filter(rng.standard_normal(len(tt)), lo=lo) * np.exp(-tt / tau)
-
-
-# ---------- Score ----------
-
-# Two bars per chord, played twice through.
-CHORDS = [("D", ["D3", "A3", "E4", "F4"]), ("B", ["B2", "F3", "A3", "D4"]),
-          ("F", ["F2", "A3", "E4", "A4"]), ("A", ["A2", "E3", "A3", "D4"])] * 2
-BASS = {"D": "D2", "B": "B1", "F": "F2", "A": "A1"}
-
-
-def pad():
-    tr = Track()
-    for i, (_, notes) in enumerate(CHORDS):
-        sec = STEP * 32 / SR + 2.0
-        tt = t(sec)
-        env = np.minimum(1, tt / 1.4) * np.minimum(1, (sec - tt) / 2.0)
-        for j, nm in enumerate(notes):
-            for det, pan in ((-0.05, -0.8), (0.0, 0.0), (0.06, 0.8)):
-                f = hz(nm) * 2 ** (det / 12)
-                s = saw(f, sec, 10, rng.uniform(0, 6)) * env
-                tr.add(s, i * 32, 0.16 / (1 + 0.2 * j), pan)
-    for ch in range(2):
-        tr.x[ch] = fft_filter(tr.x[ch], 90, 1100, 2)
-    # Distant glassy bells, like signals from far away.
-    for bar, nm, pan in ((1, "A5", -.6), (3, "E6", .7), (5, "D6", -.3), (7, "F5", .5),
-                         (9, "A5", .6), (11, "D6", -.7), (13, "E6", .2), (15, "B5", -.5)):
-        tt = t(3)
-        f = hz(nm)
-        b = sum(a * np.sin(2 * math.pi * f * r * tt) * np.exp(-tt / d) for r, a, d in ((1, 1, 1), (2.76, .3, .4)))
-        tr.add(b * np.minimum(1, tt / 0.004), bar * 16 + 8, 0.12, pan)
-    tr.echo(3, 0.55, 0.3)
-    tr.reverb(4.5, 0.9)
-    tr.write("pad", -23)
-
-
-# (16th step within an 8-bar phrase, note, bend in semitones)
-MELODY_A = [
-    (0, "D5", 0), (6, "E5", 0), (8, "F5", -1), (12, "E5", 0), (16, "D5", 0), (20, "A4", 0), (24, "B4", -1), (28, "A4", 0),
-    (32, "F4", 0), (38, "A4", 0), (40, "B4", 0), (44, "D5", 0), (48, "E5", -1), (56, "D5", 0),
-    (64, "A5", 0), (70, "F5", 0), (72, "E5", 0), (76, "F5", 0), (80, "E5", 0), (84, "D5", 0), (88, "A4", 0),
-    (96, "B4", 0), (100, "A4", 0), (104, "D5", 0), (108, "E5", 0), (112, "A4", -1), (124, "A4", 0), (126, "B4", 0),
-]
-MELODY_B = [
-    (0, "A5", -1), (3, "F5", 0), (6, "E5", 0), (8, "D5", 0), (11, "E5", 0), (14, "F5", 0), (16, "A5", 0), (22, "B5", 0), (24, "A5", 0),
-    (32, "D6", -1), (35, "B5", 0), (38, "A5", 0), (40, "F5", 0), (43, "A5", 0), (46, "F5", 0), (48, "E5", 0), (56, "D5", 0), (60, "E5", 0),
-    (64, "F5", 0), (67, "E5", 0), (70, "D5", 0), (72, "A4", 0), (75, "D5", 0), (78, "E5", 0), (80, "F5", 0), (86, "A5", 0), (88, "E5", 0),
-    (96, "D5", 0), (99, "E5", 0), (102, "A5", 0), (104, "B5", 0), (108, "A5", 0), (112, "E5", -1),
-    (120, "D5", 0), (121, "E5", 0), (122, "F5", 0), (123, "A5", 0), (124, "B5", 0), (125, "D6", 0),
-]
-
-
-def koto_track(name, melody):
-    tr = Track()
-    for rep in range(2):
-        for s, nm, bend in melody:
-            if rep and name == "koto_a" and s in (38, 100):
-                continue                                    # leave a little space second time round
-            v = rng.uniform(0.8, 1.0)
-            tr.add(koto(hz(nm), bend=bend), rep * 128 + s + rng.uniform(0, 0.05), v, rng.uniform(-.25, .25))
-            if s % 32 == 0:                                 # low octave answers the downbeat
-                low = nm[0] + str(int(nm[1]) - 2)
-                tr.add(koto(hz(low), 2.6, 0.4), rep * 128 + s, 0.6 * v, -0.3)
-    tr.echo(3, 0.45, 0.28)
-    tr.reverb(2.2, 0.35)
-    tr.write(name, -21)
+    return filt(rng.standard_normal(len(tt)), lo, hi) * np.exp(-tt / tau)
 
 
 def drive():
-    tr = Track()
-    drums = Track()
-    k, clap = kick(), noise_hit(0.07, 1200)
+    chords, seq, bass, drums, claps, fx = (Track() for _ in range(6))
+    k = kick()
     for bar in range(BARS):
         root, notes = CHORDS[bar // 2]
-        # Arcade arpeggio
-        arp = [hz(n) * 2 for n in notes]
+        # Pumping supersaw chords
+        n = BAR
+        env = np.minimum(1, np.arange(n) / (0.01 * SR)) * np.minimum(1, (n - np.arange(n)) / (0.02 * SR))
+        for nm in notes[1:]:
+            l, r = supersaw(hz(nm), n, 0.18)
+            chords.add2(l * env, r * env, bar * 16, 0.27)
+        # Sequencer: opens up through each 8-bar half
+        openness = (bar % 8) / 7
         for s in range(16):
-            sec = STEP / SR * 1.6
-            f = arp[[0, 1, 2, 3, 2, 1, 3, 2][s % 8]] * (2 if s % 16 in (6, 14) else 1)
-            tr.add(pulse(f, sec, 0.25 if bar % 4 < 2 else 0.125) * np.exp(-t(sec) / 0.07),
-                   bar * 16 + s, 0.16 + 0.06 * (s % 4 == 0), 0.5 * math.sin(s * 0.9))
-        # Octave bass
-        for s in range(0, 16, 2):
-            f = hz(BASS[root]) * (2 if s % 4 == 2 else 1)
-            sec = STEP / SR * 1.8
-            b = saw(f, sec, 7) * np.exp(-t(sec) / 0.16) * np.minimum(1, (sec - t(sec)) / 0.01)
-            tr.add(b, bar * 16 + s, 0.42)
-        # Drums
-        for s in (0, 4, 8, 12) if bar % 8 != 7 else (0, 4, 8):
-            drums.add(k, bar * 16 + s, 1.0)
+            note = notes[[0, 2, 4, 1, 3, 2, 4, 3][(s * 3 + bar) % 8 if s % 2 else s // 2 % 8] % len(notes)]
+            f = hz(note) * (2 if s % 3 else 4)
+            seq.add(pluck(f, 0.32, 0.16, 16 - 12 * openness), bar * 16 + s, 0.38 + 0.14 * (s % 4 == 0), 0.7 * math.sin(s * 2.1))
+        # Rolling bass in the gaps between kicks
+        f0 = hz(root) * (2 if hz(root) < 50 else 1)
+        for s in range(16):
+            if s % 4 == 0:
+                continue
+            sec = STEP / SR * 0.95
+            tt = t(sec)
+            b = np.tanh(1.6 * (np.sin(2 * math.pi * f0 * tt) + 0.7 * pluck(f0 * (2 if s % 8 == 7 else 1), sec, 0.2, 5)))
+            bass.add(b * np.minimum(1, tt / 0.003) * np.minimum(1, (sec - tt) / 0.012), bar * 16 + s, 0.5)
+        for s in (0, 4, 8, 12):
+            if not (bar % 8 == 7 and s == 12):
+                drums.add(k, bar * 16 + s, 0.95)
         for s in (4, 12):
-            drums.add(clap, bar * 16 + s, 0.4, 0.1)
+            for o in (0, 0.07, 0.14):
+                claps.add(noise(0.05, 900, 0.25, 9000), bar * 16 + s + o, 0.42)
         for s in range(16):
-            drums.add(noise_hit(0.02 if s % 4 != 2 else 0.05, 7000, 0.15), bar * 16 + s, 0.12 + 0.12 * (s % 4 == 2), 0.3)
-        if bar % 8 == 7:                                    # taiko fill
-            for s, f in ((10, 95), (11, 95), (12, 80), (13, 80), (14, 66), (15, 66)):
-                drums.add(taiko(f, 0.5), bar * 16 + s, 0.6, (s - 12.5) * 0.2)
-    tr.echo(3, 0.35, 0.18, 3)
-    tr.x += drums.x
-    tr.write("drive", -19)
+            o = 0.12 if s % 2 else 0                        # slight swing
+            drums.add(noise(0.016, 8000, 0.08), bar * 16 + s + o, 0.2 + 0.1 * rng.uniform(), 0.35 * (-1) ** s)
+            if s % 4 == 2:
+                drums.add(noise(0.055, 7000, 0.2), bar * 16 + s, 0.5, 0.1)
+        for s in ((7, 10) if bar % 2 else (3, 14)):         # glassy percussion
+            drums.add(fm(1400 if s % 2 else 1050, 0.12, 1.41, 2, 0.03), bar * 16 + s, 0.12, 0.6 * (-1) ** s)
+    for half in (0, 128):                                   # riser into each half, then an impact
+        n = 32 * STEP
+        p = np.arange(n) / n
+        hiss = rng.standard_normal(n)
+        fx.add2(filt(hiss, 1500, 12000, 1) * p ** 3, filt(np.roll(hiss, 900), 1500, 12000, 1) * p ** 3, half + 96, 0.16)
+        fx.add(np.sin(2 * math.pi * np.cumsum(220 * 2 ** (p * 2)) / SR) * p ** 3, half + 96, 0.07)
+        fx.add(noise(0.7, 2500, 2.5), half, 0.24)
+        tt = t(1.8)
+        fx.add(np.sin(2 * math.pi * (38 * tt + 8 * (1 - np.exp(-tt / 0.08)))) * np.exp(-tt / 0.5), half, 0.45)
+    chords.filter(220, 6500, 2)
+    chords.reverb(2.5, 0.3)
+    chords.pump(0.92, 0.17)
+    seq.echo(3, 0.45, 0.35, 5)
+    seq.reverb(2.5, 0.25)
+    seq.pump(0.45)
+    claps.reverb(1.6, 0.35, 600)
+    fx.reverb(3, 0.5)
+    mix = Track()
+    mix.x = chords.x + seq.x + bass.x + drums.x + claps.x + fx.x
+    mix.write("drive", -16.5)
+    return "drive"
 
 
 def danger():
-    tr = Track()
+    tr, beats, tick = Track(), Track(), Track()
     whole = np.arange(N) / SR
-    # Clashing low drone; frequencies are rounded to whole cycles so the loop is seamless.
-    for f, g in ((hz("D2"), 1), (hz("D2") * 2 ** (1 / 12), 0.8), (hz("A1") * 2 ** (-1 / 12), 0.6)):
-        cyc = 2 * math.pi * round(f * N / SR) / N * SR
-        for h in (1, 2, 3, 4, 5):
-            swell = 0.75 + 0.25 * np.sin(2 * math.pi * (h + 1) * whole * SR / N * 4)
-            tr.x += 0.2 * g / h * np.sin(cyc * h * whole) * swell
-    for beat in range(BARS * 2):                            # lub-dub, twice a bar
-        s = beat * 8
-        tr.add(taiko(58), s, 1.0)
-        tr.add(taiko(52), s + 1.5, 0.7)
-    for beat in range(BARS * 4):                            # tense two-note alarm on the beat
-        sec = STEP / SR * 1.5
-        f = hz("D5") if beat % 2 == 0 else hz("D5") * 2 ** (1 / 12)
-        tr.add(pulse(f, sec, 0.5) * np.exp(-t(sec) / 0.09), beat * 4, 0.16, 0.4 * (-1) ** beat)
-    tr.reverb(2.5, 0.35, lo=120)
-    tr.write("danger", -18)
+
+    def cyc(f):                                             # whole cycles per loop: no seam
+        return round(f * N / SR) * SR / N
+    for f, g, pan in ((hz("F1"), 1, 0), (hz("F1") * 1.007, 1, -.7), (hz("F1") * 0.993, 1, .7), (hz("Gb2"), .45, -.4), (hz("C2"), .4, .4)):
+        s = saw(cyc(f), N, rng.uniform())
+        a = (pan + 1) * math.pi / 4
+        tr.x += 0.3 * g * np.stack([s * math.cos(a), s * math.sin(a)])
+    growl = 0.55 + 0.45 * np.sin(2 * math.pi * cyc(0.25) * whole)
+    lo, hi = tr.x.copy(), tr.x.copy()
+    tr.x = np.stack([filt(c, None, 220, 2) for c in lo]) + growl * np.stack([filt(c, 220, 2600, 2) for c in hi]) * 2.2
+    tt = t(0.5)
+    thump = np.tanh(2 * np.sin(2 * math.pi * (43 * tt + 90 * 0.03 * (1 - np.exp(-tt / 0.03)))) * np.exp(-tt / 0.13)) * np.minimum(1, (0.5 - tt) / 0.05)
+    for s in range(0, 256, 8):
+        beats.add(thump, s, 1.0)
+        beats.add(thump, s + 1.6, 0.65)
+    for s in range(256):
+        tick.add(fm(hz("F5") if s % 4 else hz("C6"), 0.1, 1.0, 1.5, 0.03), s, 0.3 if s % 4 else 0.6, 0.6 * (-1) ** s)
+    siren = Track()
+    ph = (whole * SR / (STEP * 16)) % 1                     # one slow wail a bar
+    f = hz("F4") * 2 ** (np.sin(math.pi * ph) ** 2 * 6 / 12)
+    wail = saw(f, N) * np.sin(math.pi * ph) ** 2 * 0.5
+    siren.x = np.stack([wail, np.roll(wail, 600)])
+    siren.filter(350, 3500, 2)
+    tick.echo(3, 0.4, 0.3, 4)
+    siren.echo(4, 0.4, 0.3, 3)
+    siren.reverb(3, 0.6)
+    beats.reverb(1.5, 0.15, 60, 900)
+    tr.x += beats.x + tick.x + siren.x
+    tr.write("danger", -16.5)
+    return "danger"
+
+
+def run(fn):
+    global rng
+    rng = np.random.default_rng(sum(map(ord, fn.__name__)))
+    return fn()
 
 
 if __name__ == "__main__":
     print("Rendering music into", os.path.normpath(OUT))
-    pad()
-    koto_track("koto_a", MELODY_A)
-    koto_track("koto_b", MELODY_B)
-    drive()
-    danger()
+    with ProcessPoolExecutor(max_workers=3) as pool:
+        for name in pool.map(run, (pad, lead_a, lead_b, drive, danger)):
+            print("  music_" + name + ".flac")

@@ -16,11 +16,12 @@ final class SoundEngine {
     private var started = false
 
     /// Music layers: identical-length loops started on the same sample, mixed by fading volumes.
-    enum Layer: String, CaseIterable { case pad, koto_a, koto_b, drive, danger }
+    enum Layer: String, CaseIterable { case pad, lead_a, lead_b, drive, danger }
     private let musicMixer = AVAudioMixerNode()
     private var layers: [Layer: (player: AVAudioPlayerNode, buffer: AVAudioPCMBuffer)] = [:]
     private var levels: [Layer: Float] = [:]
     private var targets: [Layer: Float] = [:]
+    private var fadeRate: Float = 2.2
 
     init() {
         let session = AVAudioSession.sharedInstance()
@@ -128,14 +129,15 @@ final class SoundEngine {
     }
 
     /// Sets the mix the music should drift towards. Layers left out fade to silence.
-    func setMusic(_ mix: [Layer: Float]) { targets = mix }
+    /// `rate` is how fast: 2 is a smooth cross-fade, 12 is close to a cut.
+    func setMusic(_ mix: [Layer: Float], rate: Float = 2.2) { targets = mix; fadeRate = rate }
 
     /// Call every frame: eases layer volumes towards the current mix.
     func updateMusic(_ dt: Float) {
         for layer in Layer.allCases {
             let level = levels[layer] ?? 0, target = targets[layer] ?? 0
             guard abs(level - target) > 0.0005 else { continue }
-            let next = level + (target - level) * min(1, dt * 2.2)
+            let next = level + (target - level) * min(1, dt * fadeRate)
             levels[layer] = next
             layers[layer]?.player.volume = next
         }

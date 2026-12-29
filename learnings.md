@@ -7,3 +7,7 @@
 - **HUD and audio can be tested without a phone:** build small Catalyst command-line programs that render the UIKit views to PNG, or run `SoundEngine` with the output muted.
 - **Radial fade masks:** `drawRadialGradient` with `.destinationIn` leaves everything outside the radius untouched. Pass `.drawsAfterEndLocation`, or the corners stay visible.
 - **Layered music:** all layers must have the same sample count and be started with one shared `AVAudioTime`, or they drift apart.
+- **Music direction:** the first soundtrack (koto over chiptune) felt old and "vintage Japanese". The direction wanted is futuristic and spacey: supersaw pads, sidechain pumping, long reverbs, no traditional plucked instruments.
+- **Mixing for a phone speaker:** it plays almost nothing below about 150 Hz. Check the energy per frequency band, and give kicks, bass and warning sounds enough content above 800 Hz.
+- **Game-over sound:** an impact, power-down and distorted chord was "painful to hear". Use a short, clean, falling jingle: no noise, no distortion, moderate peak level.
+- **`swiftc -typecheck` is not enough:** it misses errors such as overlapping access to an array element. Do a full compile (`-emit-object -wmo`) before pushing.

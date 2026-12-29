@@ -253,3 +253,76 @@ final class EdgeGlow: UIView {
                                    cornerRadius: 46).cgPath
     }
 }
+
+/// Full-screen end of run: the room goes dark, GAME OVER slams in, then the result and restart prompt.
+final class GameOverView: UIView {
+    private let shade = UIView()
+    private let title = UILabel(), score = UILabel(), scoreCaption = UILabel(), detail = UILabel(), prompt = UILabel()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        isHidden = true
+        shade.backgroundColor = UIColor(red: 0.07, green: 0, blue: 0.02, alpha: 0.82)
+        shade.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        addSubview(shade)
+        title.text = "GAME\nOVER"
+        title.numberOfLines = 2
+        title.font = .systemFont(ofSize: 92, weight: .black)
+        title.textColor = ScorePanel.danger
+        scoreCaption.text = "FINAL SCORE"
+        scoreCaption.font = .systemFont(ofSize: 15, weight: .bold)
+        scoreCaption.textColor = UIColor(white: 1, alpha: 0.7)
+        score.font = .monospacedDigitSystemFont(ofSize: 72, weight: .bold)
+        score.textColor = .white
+        detail.font = .systemFont(ofSize: 18, weight: .semibold)
+        prompt.text = "Tap to play again"
+        prompt.font = .systemFont(ofSize: 22, weight: .bold)
+        prompt.textColor = .white
+        for l in [title, scoreCaption, score, detail, prompt] {
+            l.textAlignment = .center
+            l.layer.shadowOffset = .zero
+            l.layer.shadowOpacity = 0.9
+            l.layer.shadowRadius = 16
+            l.layer.shadowColor = (l === title ? ScorePanel.danger : .black).cgColor
+            addSubview(l)
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        shade.frame = bounds
+        let w = bounds.width, y = bounds.midY
+        for (l, top, h) in [(title, y - 235, 220), (scoreCaption, y + 20, 22), (score, y + 40, 84),
+                            (detail, y + 128, 26), (prompt, y + 200, 30)] as [(UILabel, CGFloat, CGFloat)] {
+            l.bounds = CGRect(x: 0, y: 0, width: w, height: h)
+            l.center = CGPoint(x: w / 2, y: top + h / 2)
+        }
+    }
+
+    func show(score value: Int, stage: Int, stageName: String, color: UIColor, promptDelay: TimeInterval) {
+        score.text = "\(value)"
+        detail.text = "Stage \(stage) · \(stageName)"
+        detail.textColor = color
+        isHidden = false
+        setNeedsLayout()
+        layoutIfNeeded()
+        shade.alpha = 0
+        title.alpha = 0
+        title.transform = CGAffineTransform(scaleX: 2.4, y: 2.4)
+        for l in [scoreCaption, score, detail, prompt] { l.alpha = 0 }
+        UIView.animate(withDuration: 0.3) { self.shade.alpha = 1 }
+        UIView.animate(withDuration: 0.45, delay: 0.1, usingSpringWithDamping: 0.6, initialSpringVelocity: 0) {
+            self.title.alpha = 1
+            self.title.transform = .identity
+        }
+        UIView.animate(withDuration: 0.4, delay: 0.8) { [scoreCaption, score, detail] in
+            for l in [scoreCaption, score, detail] { l.alpha = 1 }
+        }
+        UIView.animate(withDuration: 0.4, delay: promptDelay) { self.prompt.alpha = 1 }
+    }
+
+    func hide() { isHidden = true }
+}

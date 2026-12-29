@@ -33,6 +33,10 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
     let flash = UIView()
     let banner = UILabel()
     let ghostCount = UILabel()
+    let gameOverView = GameOverView()
+    let cracks = CrackOverlay()
+    var gameOverAt: CFTimeInterval = 0
+    let restartDelay = 2.0      // so frantic last taps don't skip the game-over screen
     let stageGlow = EdgeGlow(borderWidth: 0)
     let dangerGlow = EdgeGlow(borderWidth: 7)
 
@@ -143,6 +147,14 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
             view.addSubview(l)
         }
         ghostCount.layer.shadowColor = ScorePanel.danger.cgColor
+
+        gameOverView.frame = view.bounds
+        gameOverView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.addSubview(gameOverView)
+        // On top of everything, HUD included: it is the phone's own glass that breaks.
+        cracks.frame = view.bounds
+        cracks.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.addSubview(cracks)
 
         NSLayoutConstraint.activate([
             panel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 4),
@@ -297,6 +309,7 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
     }
 
     func showTitle() {
+        guard gameOverView.isHidden else { return }
         message.text = floorHeights.isEmpty
             ? "SMASH AR\n\nPoint at the floor until\nthe glowing grid appears.\n\nTap to start"
             : "SMASH AR\n\nFloor found.\n\nTap to start"
@@ -383,7 +396,10 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
 
     @objc func handleTap(_ g: UITapGestureRecognizer) {
         guard trackingReady else { return }
-        if !running { startGame(); return }
+        if !running {
+            if CACurrentMediaTime() - gameOverAt > restartDelay { startGame() }
+            return
+        }
         guard ballCount > 0 else { return }
 
         let p = g.location(in: sceneView)
@@ -449,6 +465,11 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         multiplier = 1
         running = true
         message.text = nil
+        gameOverView.hide()
+        cracks.clear()
+        cracks.healsOverTime = true
+        dangerGlow.layer.removeAllAnimations()
+        dangerGlow.alpha = 0
         setTrackingGrids(visible: false)
         updateHUD()
         enterStage(0)
@@ -485,6 +506,7 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
     func applyStageColors(duration: CFTimeInterval) {
         let color = stage.palette.color
         panel.setAccent(color)
+        cracks.accent = color
         message.layer.shadowColor = color.cgColor
         stageGlow.setColor(color, strength: 0.26, duration: duration)
         SCNTransaction.begin()
@@ -496,12 +518,12 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
     // MARK: Running out of balls
 
     func updateMusicMix() {
-        guard running else { sound.setMusic([.pad: 0.9, .koto_a: 0.35]); return }
-        let melody: SoundEngine.Layer = stageIndex % 2 == 0 ? .koto_a : .koto_b
+        guard running else { sound.setMusic([.pad: 1]); return }
+        let melody: SoundEngine.Layer = stageIndex % 2 == 0 ? .lead_a : .lead_b
         switch alert {
-        case .none: sound.setMusic([.pad: 0.8, melody: 0.8, .drive: 0.6])
-        case .low: sound.setMusic([.pad: 0.3, .drive: 0.35, .danger: 0.8])
-        case .critical: sound.setMusic([.drive: 0.15, .danger: 1])
+        case .none: sound.setMusic([.pad: 0.7, melody: 0.8, .drive: 0.75])
+        case .low: sound.setMusic([.drive: 0.4, .danger: 0.8])
+        case .critical: sound.setMusic([.danger: 1])
         }
     }
 
@@ -555,13 +577,26 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
     }
 
     func gameOver() {
+        guard running else { return }
         running = false
-        playAhead("gameover", volume: 0.9)
+        gameOverAt = CACurrentMediaTime()
+        cracks.healsOverTime = false
         updateAlert(0)
-        updateMusicMix()
         banner.layer.removeAllAnimations()
         banner.alpha = 0
-        message.text = "GAME OVER\n\nStage \(stageIndex + 1) · \(stage.name)\nScore \(score)\n\nTap to play again"
+
+        // The music cuts dead so the game-over sound has the stage to itself, then the calm theme returns.
+        sound.setMusic([:], rate: 14)
+        playAhead("gameover", volume: 1)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { if !self.running { self.updateMusicMix() } }
+
+        for delay in [0, 0.12, 0.24] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { self.heavyHaptic.impactOccurred() }
+        }
+        dangerGlow.layer.removeAllAnimations()
+        dangerGlow.alpha = 1
+        gameOverView.show(score: score, stage: stageIndex + 1, stageName: stage.name, color: stage.palette.color,
+                          promptDelay: restartDelay)
         setTrackingGrids(visible: true)
     }
 
@@ -627,6 +662,7 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         let dt = lastTime == 0 ? 0 : Float(min(now - lastTime, 0.05))
         lastTime = now
         configureCameraIfNeeded()
+        cracks.update(CGFloat(dt))
         guard let cam = cameraTransform else { return }
         let camPos = V3(cam.columns.3.x, cam.columns.3.y, cam.columns.3.z)
         sound.setListener(cam)
@@ -902,9 +938,24 @@ final class GameViewController: UIViewController, ARSessionDelegate, ARSCNViewDe
         }
     }
 
+    /// Cracks the screen on the side the glass came in from, harder for bigger and faster pieces.
+    func crackScreen(_ o: Obstacle, part: GlassPart, partCenter: V3) {
+        guard let pov = sceneView.pointOfView else { return }
+        let extent = part.mesh.extent, speed = simd_length(o.velocity)
+        let offset = pov.simdConvertPosition(partCenter, from: nil) / (extent / 2 + 0.08)
+        let from = speed > 1e-4 ? -pov.simdConvertVector(o.velocity / speed, from: nil) : .zero
+        func along(_ off: Float, _ dir: Float) -> CGFloat {
+            CGFloat(simd_clamp(simd_clamp(off, -1, 1) * 0.3 + dir * 0.35 + .random(in: -0.07...0.07), -0.46, 0.46))
+        }
+        let p = CGPoint(x: view.bounds.width * (0.5 + along(offset.x, from.x)),
+                        y: view.bounds.height * (0.5 - along(offset.y, from.y)))
+        cracks.strike(at: p, energy: CGFloat(simd_clamp(0.5 + extent * 0.45 + speed * 0.35, 0.7, 1.5)))
+    }
+
     func playerHit(by o: Obstacle, part: GlassPart, camPos: V3) {
         let center = part.node.simdConvertPosition((part.lo + part.hi) / 2, to: nil)
         let toward = simd_length(o.velocity) > 1e-4 ? simd_normalize(o.velocity) : .zero
+        crackScreen(o, part: part, partCenter: center)
         smash(o, hitPart: part, impactWorld: center, dir: toward, whole: true)
         sound.play("crash", at: camPos + V3(0, -0.1, 0), volume: 1, reverb: 0.3)
         ballCount = max(0, ballCount - 10)

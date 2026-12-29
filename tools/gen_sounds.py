@@ -257,15 +257,48 @@ def stage():
     return finish(out, peak=0.8)
 
 
-def game_over():
-    """Three falling bells over a dying low note."""
-    rng = np.random.default_rng(43)
-    out = np.zeros(int(2.8 * SR))
-    for i, f in enumerate((698.5, 466.2, 293.7)):
-        place(out, bell(rng, f, 1.8, 0.9), i * 0.28)
-    t = tvec(2.0)
-    place(out, 1.2 * np.sin(2 * math.pi * (73.4 * t - 6 * t ** 2)) * np.exp(-t / 0.6), 0.56)
-    return finish(out, peak=0.8)
+def note(f, sec, harmonics, tau, bend=0.0, vib=0.0):
+    """Clean synth note with soft edges. bend: semitones fallen by the end; vib: vibrato depth."""
+    t = tvec(sec)
+    p = t / sec
+    fr = f * 2 ** ((-bend * p ** 1.5 + vib * np.sin(2 * math.pi * 5.5 * t) * np.minimum(1, t / 0.25)) / 12)
+    ph = 2 * math.pi * np.cumsum(fr) / SR
+    x = sum(g * np.sin(k * ph) for k, g in harmonics)
+    return x * np.exp(-t / tau) * np.minimum(1, t / 0.006) * np.minimum(1, (sec - t) / 0.06)
+
+
+SOFT_SQUARE = [(1, 1.0), (3, 0.26), (5, 0.10), (7, 0.04)]
+BRASSY = [(1, 1.0), (2, 0.55), (3, 0.32), (4, 0.16), (5, 0.08)]
+ROUND = [(1, 1.0), (2, 0.18), (3, 0.05)]
+
+
+def game_over(style):
+    """Classic game-over jingle: a short falling tune that slows down. No noise, no distortion."""
+    out = np.zeros(int(3.2 * SR))
+    if style == "arcade":       # stepping down, then a low final note
+        tune = [(0.00, 698.5, 0.16), (0.17, 587.3, 0.16), (0.34, 523.3, 0.16), (0.53, 415.3, 0.22),
+                (0.78, 392.0, 0.28), (1.12, 349.2, 1.3)]
+        for i, (at, f, sec) in enumerate(tune):
+            last = i == len(tune) - 1
+            place(out, note(f, sec, SOFT_SQUARE, 0.55 if last else 0.3, vib=0.25 if last else 0), at)
+            place(out, 0.5 * note(f / 2, sec, ROUND, 0.6 if last else 0.3), at)
+        echo, gain = 0.17, 0.22
+    elif style == "wah":        # wah, wah, wah, waaah
+        for at, f, sec, bend, vib in ((0.0, 466.2, 0.34, 0.5, 0), (0.38, 440.0, 0.34, 0.5, 0),
+                                      (0.76, 415.3, 0.34, 0.5, 0), (1.14, 392.0, 1.4, 2.0, 0.5)):
+            place(out, note(f, sec, BRASSY, 1.2, bend, vib), at)
+            place(out, 0.4 * note(f / 2, sec, ROUND, 1.2, bend, vib), at)
+        echo, gain = 0.19, 0.12
+    else:                       # space: soft falling chime over a warm chord
+        for at, f, sec in ((0.0, 1046.5, 0.9), (0.24, 830.6, 0.9), (0.48, 698.5, 0.9), (0.76, 523.3, 1.0), (1.1, 349.2, 1.6)):
+            place(out, note(f, sec, ROUND, 0.45), at)
+        for f in (174.6, 261.6, 415.3):
+            place(out, 0.35 * note(f, 1.9, ROUND, 0.8), 1.1)
+        echo, gain = 0.24, 0.35
+    for k in range(1, 5):
+        d = int(echo * k * SR)
+        out[d:] += gain ** k * out[:-d]
+    return finish(biquad(out, "lp", 4500), peak=0.6, fade=0.5)
 
 
 if __name__ == "__main__":
@@ -284,4 +317,4 @@ if __name__ == "__main__":
     write("multiplier_1", multiplier())
     write("alarm_1", alarm())
     write("stage_1", stage())
-    write("gameover_1", game_over())
+    write("gameover_1", game_over("arcade"))      # other styles: "wah", "space"
